@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         eBay PSA Cert Finder
 // @namespace    https://github.com/jdmoorman/ebay-psa-cert-userscript
-// @version      0.1.0
+// @version      0.1.1
 // @description  Reads PSA cert numbers from listing photos on eBay search results and flags listings whose cert falls in your range.
 // @author       jdmoorman
 // @license      MIT
@@ -609,12 +609,30 @@
     return null;
   }
 
+  /** The whole listing card for a link: the OUTERMOST ancestor that still contains only this one listing.
+   *  (eBay photo carousels put each photo in its own <li>, so the nearest <li> is not the card.) */
+  function cardFor(a, itemId) {
+    const marked = a.closest('[data-listingid], .s-card, .s-item, .su-item-card, .s-item-card');
+    if (marked && !marked.closest('.carousel__list')) return marked;
+    let best = null;
+    for (let el = a.parentElement; el && el !== document.body; el = el.parentElement) {
+      const ids = new Set([...el.querySelectorAll('a[href*="/itm/"]')].map(itemIdOf).filter(Boolean));
+      if (ids.size !== 1 || !ids.has(itemId)) break;
+      if (el.tagName === 'LI' || el.matches('[data-listingid]')) best = el;
+    }
+    return best;
+  }
+
   function findCards() {
+    // Re-attach badges that eBay wiped while re-rendering a card.
+    recsById.forEach((recs) => recs.forEach((rec) => {
+      if (rec.el.isConnected && rec.badge && !rec.badge.isConnected) { mountBadge(rec); }
+    }));
     for (const a of document.querySelectorAll('a[href*="/itm/"]')) {
       const itemId = itemIdOf(a);
       if (!itemId || a.closest('[aria-hidden="true"], #psa-cf-panel')) continue;
-      const card = a.closest('li, .s-card, .s-item, [data-listingid]');
-      if (!card || elToRec.has(card) || !card.querySelector('img')) continue;
+      const card = cardFor(a, itemId);
+      if (!card || elToRec.has(card)) continue;
       const ids = new Set([...card.querySelectorAll('a[href*="/itm/"]')].map(itemIdOf).filter(Boolean));
       if (ids.size !== 1) continue; // a carousel/section, not a single listing
       const titleEl = card.querySelector('.s-card__title, .s-item__title, [role="heading"]');
@@ -670,7 +688,13 @@
     try {
       let imgId = cardImageId(rec.el);
       for (let i = 0; !imgId && i < 5; i++) { await sleep(800); imgId = cardImageId(rec.el); } // lazy-loaded thumbnails
-      if (!imgId) throw new Error('no listing photo found on the card');
+      if (!imgId) {
+        // Photo not rendered yet: free the slot and retry when the card scrolls into view again.
+        inflight.delete(itemId);
+        setView(itemId, 'idle');
+        io.observe(rec.el);
+        return;
+      }
       setView(itemId, 'scanning');
       const certs = await scanPhoto(imgId);
       setResult(itemId, { c: certs, s: certs.length ? 'barcode in main photo' : null, i: imgId, d: false });
@@ -752,9 +776,10 @@
   }
 
   function mountBadge(rec) {
+    const media = rec.el.querySelector('.su-card-container__media, .s-card__media-wrapper, .su-media-container, .s-item__image-section, .s-item__image');
     const img = rec.el.querySelector('img');
     const link = img && img.closest('a');
-    const host = link && rec.el.contains(link) && link.parentElement ? link.parentElement : img ? img.parentElement : rec.el;
+    const host = media || (link && rec.el.contains(link) && link.parentElement ? link.parentElement : img ? img.parentElement : rec.el);
     if (getComputedStyle(host).position === 'static') host.style.position = 'relative';
     const badge = document.createElement('psa-cf-badge'); // custom tag: eBay styles `.su-image > div` to fill the photo
     badge.className = 'psa-cf-badge';

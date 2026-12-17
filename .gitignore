@@ -1,3 +1,5 @@
 scratch/
 node_modules/
 *.mhtml
+*.htm
+*_files/
