@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         eBay PSA Cert Finder
 // @namespace    https://github.com/jdmoorman/ebay-psa-cert-userscript
-// @version      0.2.3
+// @version      0.2.4
 // @description  Reads PSA cert numbers from listing photos on eBay search results and flags listings whose cert falls in your range.
 // @author       jdmoorman
 // @license      MIT
@@ -1047,7 +1047,6 @@
   #psa-cf-panel .psa-cf-scale-head{display:flex;justify-content:space-between;align-items:baseline}
   #psa-cf-panel .psa-cf-scale-val{font-size:13px;color:#59636e;font-weight:400}
   #psa-cf-panel .psa-cf-warn{color:#9a6700;font-size:12px;margin-top:4px}
-  #psa-cf-panel .psa-cf-stats{margin-top:12px;font-size:13px}
   #psa-cf-panel .psa-cf-notice{margin-top:8px;font-size:13px;color:#9a6700}
   #psa-cf-panel .psa-cf-buttons{display:flex;gap:8px;margin-top:12px}
   #psa-cf-panel button{font-size:14px;padding:6px 10px;border-radius:6px;border:1px solid #d0d7de;background:#f6f8fa;cursor:pointer}
@@ -1199,9 +1198,7 @@
     const scaleInput = el('input', { id: 'psa-cf-scale', type: 'range', min: '0.75', max: '2.5', step: '0.05' });
     const borderVal = el('span', { className: 'psa-cf-scale-val' });
     const borderInput = el('input', { id: 'psa-cf-border', type: 'range', min: '0', max: '10', step: '1' });
-    const statsEl = el('div', { className: 'psa-cf-stats' });
     const noticeEl = el('div', { className: 'psa-cf-notice' });
-    const clearBtn = el('button', { type: 'button', id: 'psa-cf-clear' }, 'Clear saved results');
     const closeBtn = el('button', { type: 'button', id: 'psa-cf-close' }, 'Close');
 
     panel = el(
@@ -1219,12 +1216,11 @@
       scaleInput,
       el('label', { htmlFor: 'psa-cf-border', className: 'psa-cf-scale-head' }, el('span', null, 'Border size'), borderVal),
       borderInput,
-      statsEl,
       noticeEl,
-      el('div', { className: 'psa-cf-buttons' }, clearBtn, closeBtn),
+      el('div', { className: 'psa-cf-buttons' }, closeBtn),
     );
     document.body.append(panel, fab);
-    ui = { minInput, maxInput, rangeWarn, scaleInput, scaleVal, borderInput, borderVal, statsEl, noticeEl };
+    ui = { minInput, maxInput, rangeWarn, scaleInput, scaleVal, borderInput, borderVal, noticeEl };
 
     minInput.value = settings.min ?? '';
     maxInput.value = settings.max ?? '';
@@ -1256,22 +1252,12 @@
       applyAppearance();
       store.set('settings', settings);
     });
-
-    clearBtn.addEventListener('click', async () => {
-      if (!window.confirm('Forget all saved cert results and rescan this page?')) return;
-      clearTimeout(saveTimer);
-      saveTimer = null;
-      cache = {};
-      await store.set('cache', cache);
-      window.location.reload();
-    });
   }
 
   function updatePanel() {
     if (!fab || !ui) return;
     let total = 0;
     let done = 0;
-    let withCert = 0;
     let matches = 0;
     recsById.forEach((recs, id) => {
       const liveRec = recs.find((r) => r.el.isConnected);
@@ -1281,10 +1267,7 @@
       if (inflight.has(id)) return;
       if (liveRec.view === 'error') done++;
       else if (e && (e.c.length || e.d || status.deepPaused)) done++;
-      if (e && e.c.length) {
-        withCert++;
-        if (e.c.some((c) => inRange(c) === true)) matches++;
-      }
+      if (e && e.c.length && e.c.some((c) => inRange(c) === true)) matches++;
     });
     const busy = scanQueue.size + deepQueue.size > 0;
     const hasRange = settings.min != null || settings.max != null;
@@ -1294,14 +1277,6 @@
     const inverted = settings.min != null && settings.max != null && settings.min > settings.max;
     ui.rangeWarn.hidden = !inverted;
     if (inverted) ui.rangeWarn.textContent = 'Note: "Cert from" is greater than "Cert to", so nothing can match.';
-
-    const statsNodes = [
-      'Listings checked: ', el('b', null, done), ` of ${total}`, el('br'),
-      'Cert found: ', el('b', null, withCert),
-    ];
-    if (hasRange) statsNodes.push(' · In range: ', el('b', null, matches));
-    statsNodes.push(el('br'), `Decoder: ${status.decoder}`);
-    ui.statsEl.replaceChildren(...statsNodes.map((n) => (typeof n === 'string' ? document.createTextNode(n) : n)));
     ui.noticeEl.textContent = status.notice;
   }
 
@@ -1332,6 +1307,7 @@
     let revealed = null;
     let activeCard = null;
     let moved = false;
+    let toggledByHold = false;
     let startX = 0;
     let startY = 0;
     const cancelTimer = () => { if (timer) { clearTimeout(timer); timer = null; } };
@@ -1341,15 +1317,20 @@
         revealed = null;
       }
     };
-    const revealCard = (card) => {
-      if (revealed && revealed !== card) clearRevealed();
-      card.classList.add('psa-cf-reveal');
-      revealed = card;
+    const toggleCard = (card) => {
+      if (revealed === card) {
+        clearRevealed();
+      } else {
+        clearRevealed();
+        card.classList.add('psa-cf-reveal');
+        revealed = card;
+      }
     };
     document.addEventListener('touchstart', (e) => {
       cancelTimer();
       activeCard = null;
       moved = false;
+      toggledByHold = false;
       if (e.touches.length !== 1) return;
       const card = e.target && e.target.closest && e.target.closest('.psa-cf-card-nomatch');
       if (revealed && revealed !== card) clearRevealed();
@@ -1359,7 +1340,10 @@
       startY = e.touches[0].clientY;
       timer = setTimeout(() => {
         timer = null;
-        if (!moved && activeCard === card) revealCard(card);
+        if (!moved && activeCard === card) {
+          toggleCard(card);
+          toggledByHold = true;
+        }
       }, 400);
     }, { passive: true });
     document.addEventListener('touchmove', (e) => {
@@ -1370,7 +1354,7 @@
     }, { passive: true });
     document.addEventListener('touchend', () => {
       cancelTimer();
-      if (activeCard && !moved) revealCard(activeCard);
+      if (activeCard && !moved && !toggledByHold) toggleCard(activeCard);
       activeCard = null;
     }, { passive: true });
     document.addEventListener('touchcancel', () => {

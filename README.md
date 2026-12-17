@@ -39,7 +39,7 @@ The script lives at:
 2. Tap the dark **PSA** button in the bottom-right corner to set **Cert from / Cert to** (only "to" = below that number; only "from" = above it; both = between; leave both empty to just show certs).
 3. Badges fill in as you scroll. When a listing's main photo has no readable barcode, the script automatically checks the listing page for a "Certification Number" field and tries up to 5 more photos. The button shows `PSA ✓matches · checked/total`.
 
-Results are remembered, so revisiting a search doesn't download anything again. **Clear saved results** in the panel resets this.
+Results are remembered, so revisiting a search doesn't download anything again.
 
 ## How it works and its limits
 
