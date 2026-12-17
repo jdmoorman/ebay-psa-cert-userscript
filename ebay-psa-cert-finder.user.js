@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         eBay PSA Cert Finder
 // @namespace    https://github.com/jdmoorman/ebay-psa-cert-userscript
-// @version      0.2.2
+// @version      0.2.3
 // @description  Reads PSA cert numbers from listing photos on eBay search results and flags listings whose cert falls in your range.
 // @author       jdmoorman
 // @license      MIT
@@ -1028,7 +1028,8 @@
   .psa-cf-badge.psa-cf-tap{cursor:pointer}
   .psa-cf-card-match{outline:var(--psa-cf-border, 4px) solid #1a7f37!important;outline-offset:calc(-1 * var(--psa-cf-border, 4px));border-radius:10px}
   .psa-cf-card-nomatch{opacity:.28;filter:grayscale(65%);transition:opacity .15s ease,filter .15s ease}
-  .psa-cf-card-nomatch:hover{opacity:.75;filter:grayscale(15%)}
+  @media (hover: hover) and (pointer: fine){.psa-cf-card-nomatch:hover{opacity:.75;filter:grayscale(15%)}}
+  .psa-cf-card-nomatch.psa-cf-reveal{opacity:.75;filter:grayscale(15%)}
   .psa-cf-card-norange{outline:var(--psa-cf-border, 4px) solid #0969da!important;outline-offset:calc(-1 * var(--psa-cf-border, 4px));border-radius:10px}
   #psa-cf-fab{position:fixed;right:12px;bottom:12px;z-index:2147483646;border:0;border-radius:20px;padding:9px 14px;
     font:700 14px/1 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;color:#fff;background:#1f2328;
@@ -1154,8 +1155,10 @@
     b.className = cls ? `psa-cf-badge ${cls}` : 'psa-cf-badge';
     b.title = title;
     b.replaceChildren(...nodes.map((n) => (typeof n === 'string' ? document.createTextNode(n) : n)));
+    const isNoMatch = b.classList.contains('psa-cf-nomatch') || b.classList.contains('psa-cf-none');
     rec.el.classList.toggle('psa-cf-card-match', b.classList.contains('psa-cf-match'));
-    rec.el.classList.toggle('psa-cf-card-nomatch', b.classList.contains('psa-cf-nomatch') || b.classList.contains('psa-cf-none'));
+    rec.el.classList.toggle('psa-cf-card-nomatch', isNoMatch);
+    if (!isNoMatch) rec.el.classList.remove('psa-cf-reveal');
     rec.el.classList.toggle('psa-cf-card-norange', b.classList.contains('psa-cf-norange'));
   }
 
@@ -1324,12 +1327,66 @@
     return out;
   }
 
+  function setupTouchReveal() {
+    let timer = null;
+    let revealed = null;
+    let activeCard = null;
+    let moved = false;
+    let startX = 0;
+    let startY = 0;
+    const cancelTimer = () => { if (timer) { clearTimeout(timer); timer = null; } };
+    const clearRevealed = () => {
+      if (revealed) {
+        revealed.classList.remove('psa-cf-reveal');
+        revealed = null;
+      }
+    };
+    const revealCard = (card) => {
+      if (revealed && revealed !== card) clearRevealed();
+      card.classList.add('psa-cf-reveal');
+      revealed = card;
+    };
+    document.addEventListener('touchstart', (e) => {
+      cancelTimer();
+      activeCard = null;
+      moved = false;
+      if (e.touches.length !== 1) return;
+      const card = e.target && e.target.closest && e.target.closest('.psa-cf-card-nomatch');
+      if (revealed && revealed !== card) clearRevealed();
+      if (!card) return;
+      activeCard = card;
+      startX = e.touches[0].clientX;
+      startY = e.touches[0].clientY;
+      timer = setTimeout(() => {
+        timer = null;
+        if (!moved && activeCard === card) revealCard(card);
+      }, 400);
+    }, { passive: true });
+    document.addEventListener('touchmove', (e) => {
+      if (!activeCard || e.touches.length !== 1) { moved = true; cancelTimer(); return; }
+      const dx = e.touches[0].clientX - startX;
+      const dy = e.touches[0].clientY - startY;
+      if (dx * dx + dy * dy > 100) { moved = true; cancelTimer(); } // >10px movement = scroll
+    }, { passive: true });
+    document.addEventListener('touchend', () => {
+      cancelTimer();
+      if (activeCard && !moved) revealCard(activeCard);
+      activeCard = null;
+    }, { passive: true });
+    document.addEventListener('touchcancel', () => {
+      cancelTimer();
+      activeCard = null;
+      moved = true;
+    }, { passive: true });
+  }
+
   async function main() {
     const savedSettings = await store.get('settings', {});
     if (savedSettings && typeof savedSettings === 'object') settings = { ...settings, ...savedSettings };
     cache = loadCleanCache(await store.get('cache', {}));
     injectCss();
     buildPanel();
+    setupTouchReveal();
     findCards();
 
     // Non-starving throttle: continuous DOM churn during scrolling won't delay card detection forever.
