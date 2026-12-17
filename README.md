@@ -17,7 +17,7 @@ Tap the number on a badge to verify it on psacard.com.
 ## Install
 
 The script lives at:
-`https://raw.githubusercontent.com/jdmoorman/ebay-psa-cert-userscript/main/ebay-psa-cert-finder.user.js`
+[ebay-psa-cert-finder.user.js](https://raw.githubusercontent.com/jdmoorman/ebay-psa-cert-userscript/main/ebay-psa-cert-finder.user.js)
 (the GitHub repo must be **public** for this link to work).
 
 ### Desktop: Chrome + Tampermonkey (free)
