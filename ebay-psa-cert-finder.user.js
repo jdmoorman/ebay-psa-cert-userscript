@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         eBay PSA Cert Finder
 // @namespace    https://github.com/jdmoorman/ebay-psa-cert-userscript
-// @version      0.2.4
+// @version      0.2.5
 // @description  Reads PSA cert numbers from listing photos on eBay search results and flags listings whose cert falls in your range.
 // @author       jdmoorman
 // @license      MIT
@@ -566,7 +566,7 @@
       // Only pay for label segmentation when the top-40% crops didn't decode.
       const label = findLabel(photo.src, W, H);
       if (label) {
-        for (const [scale, sharp] of [[2.5, true], [2, false]]) {
+        for (const [scale, sharp] of [[1, false], [2, true], [2.5, true]]) {
           const imgData = grab(photo.src, label, scale, sharp);
           for (const extra of [undefined, { binarizer: 'FixedThreshold' }]) {
             const texts = await dec.read(imgData, extra);
@@ -895,8 +895,25 @@
     return entry && Array.isArray(entry.c) && (entry.c.length > 0 || Date.now() - (entry.t || 0) < NEG_TTL_MS);
   }
 
+  const PSA_RE = /\bPSA\b/i;
+  const OTHER_GRADER_RE = /\b(CGC|BGS|BECKETT|SGC|CSG|ARS|HGA|PCG|TAG(?=\s+(?:10|9(?:\.5)?|8(?:\.5)?|7|6|GEM|MINT|PRISTINE|GRADED)\b)|ACE(?=\s+(?:10|9|8|7|GEM|MINT|GRADED)\b))\b/i;
+
+  function nonPsaGrader(title) {
+    if (!title || PSA_RE.test(title)) return null;
+    const m = title.match(OTHER_GRADER_RE);
+    return m ? m[1].toUpperCase() : null;
+  }
+
   function start(rec) {
     const { itemId } = rec;
+    const other = nonPsaGrader(rec.title);
+    if (other) {
+      rec.view = 'nonPsa';
+      rec.msg = other;
+      render(rec);
+      updatePanel();
+      return;
+    }
     const imgIds = cardImageIds(rec.el);
     const imgId = imgIds[0] || null;
     const cached = cache[itemId];
@@ -1115,6 +1132,11 @@
       case 'deep':
         nodes.push('Checking listing…');
         break;
+      case 'nonPsa':
+        cls = 'psa-cf-none';
+        nodes.push(`Not PSA (${rec.msg || 'other'})`);
+        title = `Skipped: listing title indicates ${rec.msg || 'a non-PSA grader'}.`;
+        break;
       case 'error':
         cls = 'psa-cf-error psa-cf-tap';
         nodes.push('Error · tap to retry');
@@ -1265,7 +1287,7 @@
       total++;
       const e = cache[id];
       if (inflight.has(id)) return;
-      if (liveRec.view === 'error') done++;
+      if (liveRec.view === 'error' || liveRec.view === 'nonPsa') done++;
       else if (e && (e.c.length || e.d || status.deepPaused)) done++;
       if (e && e.c.length && e.c.some((c) => inRange(c) === true)) matches++;
     });
