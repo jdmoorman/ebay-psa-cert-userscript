@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         eBay PSA Cert Finder
 // @namespace    https://github.com/jdmoorman/ebay-psa-cert-userscript
-// @version      0.1.1
+// @version      0.2.0
 // @description  Reads PSA cert numbers from listing photos on eBay search results and flags listings whose cert falls in your range.
 // @author       jdmoorman
 // @license      MIT
@@ -37,26 +37,52 @@
   const STORE_PREFIX = 'psaCertFinder.';
   const CACHE_MAX = 4000; // listings remembered
   const NEG_TTL_MS = 7 * 24 * 3600 * 1000; // re-check "no cert found" listings after a week
-  const MOBILE = window.matchMedia('(pointer: coarse)').matches;
+  const MOBILE = typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches;
   const SCAN_CONCURRENCY = MOBILE ? 2 : 3; // parallel photo downloads/decodes
   const DEEP_GAP_MS = 1500; // pause between listing-page fetches (be polite to eBay)
   const MAX_DEEP_PHOTOS = 5; // extra photos to try per listing during deep scan
-  const LOOKAHEAD = '400px 0px'; // start scanning cards slightly before they scroll into view
+  const LOOKAHEAD_PX = 400; // start scanning cards slightly before they scroll into view
+  const IMG_TIMEOUT_MS = 15000;
+  const ITEM_TIMEOUT_MS = 20000;
+  const WASM_TIMEOUT_MS = 30000;
+  const MAX_NO_IMG_TRIES = 2;
 
-  const imgUrl = (id) => `https://i.ebayimg.com/images/g/${id}/s-l1600.webp`;
+  const imgUrl = (id, ext = 'webp') => `https://i.ebayimg.com/images/g/${id}/s-l1600.${ext}`;
   const log = (...a) => console.debug('[PSA Cert Finder]', ...a);
   const warn = (...a) => console.warn('[PSA Cert Finder]', ...a);
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
   // ---------------------------------------------------------------------------
+  // Tiny DOM builder (avoids innerHTML for safety and Trusted Types compatibility)
+  // ---------------------------------------------------------------------------
+  function el(tag, props, ...children) {
+    const node = document.createElement(tag);
+    if (props) {
+      for (const [k, v] of Object.entries(props)) {
+        if (v == null) continue;
+        if (k === 'className') node.className = v;
+        else if (k === 'dataset') Object.assign(node.dataset, v);
+        else if (k in node && k !== 'list' && k !== 'type') node[k] = v;
+        else node.setAttribute(k, String(v));
+      }
+    }
+    for (const c of children.flat()) {
+      if (c == null || c === false) continue;
+      node.append(typeof c === 'string' || typeof c === 'number' ? document.createTextNode(String(c)) : c);
+    }
+    return node;
+  }
+
+  // ---------------------------------------------------------------------------
   // Cert number parsing
   // ---------------------------------------------------------------------------
   const CERT_LABEL_RE = /\bcert(?:ification)?\.?\s*(?:number|num\.?|no\.?|#)?\s*[:#]?\s*(\d{7,10})\b/gi;
+  const PSA_CERT_URL_RE = /(?:^|psacard\.com\/)cert\/(\d{7,10})\b/i;
 
   /** A barcode payload -> cert number, or null. Handles plain digits and PSA QR links (…/cert/123456789). */
   function certFromBarcode(text) {
     if (!text) return null;
-    const url = text.match(/cert\/(\d{7,10})\b/i);
+    const url = text.match(PSA_CERT_URL_RE);
     if (url) return url[1];
     const t = text.trim();
     return /^\d{7,10}$/.test(t) ? t : null;
@@ -74,10 +100,15 @@
   // ---------------------------------------------------------------------------
   const IMG_G_RE = /i\.ebayimg\.com\/(?:thumbs\/)?images\/g\/([A-Za-z0-9~_-]{6,})\/s-l\d+/g;
   const IMG_Z_RE = /i\.ebayimg\.com\/\d+\/s\/[A-Za-z0-9=_-]+\/z\/([A-Za-z0-9~_-]{6,})\//g;
+  const HASH_G_RE = /[?&]hash=[^&#]*:g:([A-Za-z0-9~_-]{6,})(?:[&#]|$)/;
 
   function imageIdsIn(str) {
     const ids = [];
-    for (const re of [IMG_G_RE, IMG_Z_RE]) for (const m of (str || '').matchAll(re)) if (!ids.includes(m[1])) ids.push(m[1]);
+    for (const re of [IMG_G_RE, IMG_Z_RE]) {
+      for (const m of (str || '').matchAll(re)) {
+        if (!ids.includes(m[1])) ids.push(m[1]);
+      }
+    }
     return ids;
   }
 
@@ -124,6 +155,7 @@
         const req = fn(tx.objectStore('kv'));
         tx.oncomplete = () => { db.close(); resolve(req && req.result); };
         tx.onerror = () => { db.close(); reject(tx.error); };
+        tx.onabort = () => { db.close(); reject(tx.error || new Error('idb aborted')); };
       };
     });
   }
@@ -133,25 +165,65 @@
   // ---------------------------------------------------------------------------
   // Network helpers
   // ---------------------------------------------------------------------------
+  function httpError(status, url) {
+    const err = new Error(`HTTP ${status} for ${url}`);
+    err.httpStatus = status;
+    return err;
+  }
+
   /** Cross-origin GET via the userscript manager (not subject to eBay's page CSP). */
-  function gmRequest(url, responseType = 'text') {
-    const fn = hasGM4('xmlHttpRequest') ? GM.xmlHttpRequest : typeof GM_xmlhttpRequest === 'function' ? GM_xmlhttpRequest : null;
+  function gmRequest(url, responseType = 'text', timeoutMs = IMG_TIMEOUT_MS) {
+    const fn = hasGM4('xmlHttpRequest')
+      ? GM.xmlHttpRequest
+      : typeof GM_xmlhttpRequest === 'function'
+        ? GM_xmlhttpRequest
+        : null;
     if (!fn) return Promise.reject(new Error('GM.xmlHttpRequest unavailable'));
     return new Promise((resolve, reject) => {
-      const ret = fn({
-        method: 'GET',
-        url,
-        responseType,
-        timeout: 30000,
-        onload: (res) => {
-          if (res.status >= 200 && res.status < 300) resolve(responseType === 'text' ? res.responseText : res.response);
-          else reject(new Error(`HTTP ${res.status} for ${url}`));
-        },
-        onerror: () => reject(new Error(`network error for ${url}`)),
-        ontimeout: () => reject(new Error(`timeout for ${url}`)),
-      });
-      if (ret && typeof ret.catch === 'function') ret.catch(reject);
+      let settled = false;
+      const done = (ok, val) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(guard);
+        (ok ? resolve : reject)(val);
+      };
+      // Guard timer in case a manager ignores the timeout option or drops callbacks.
+      const guard = setTimeout(() => done(false, new Error(`timeout for ${url}`)), timeoutMs + 2000);
+      try {
+        const ret = fn({
+          method: 'GET',
+          url,
+          responseType,
+          timeout: timeoutMs,
+          onload: (res) => {
+            if (res.status >= 200 && res.status < 300) {
+              done(true, responseType === 'text' ? res.responseText : res.response);
+            } else {
+              done(false, httpError(res.status, url));
+            }
+          },
+          onerror: () => done(false, new Error(`network error for ${url}`)),
+          ontimeout: () => done(false, new Error(`timeout for ${url}`)),
+          onabort: () => done(false, new Error(`request aborted for ${url}`)),
+        });
+        if (ret && typeof ret.catch === 'function') ret.catch((e) => done(false, e));
+      } catch (e) {
+        done(false, e);
+      }
     });
+  }
+
+  async function fetchWithTimeout(url, options = {}, timeoutMs = ITEM_TIMEOUT_MS) {
+    const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+    try {
+      return await fetch(url, ctrl ? { ...options, signal: ctrl.signal } : options);
+    } catch (e) {
+      if (e && e.name === 'AbortError') throw new Error(`timeout for ${url}`);
+      throw e;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 
   /** Copy anything buffer-like into a plain ArrayBuffer owned by this realm. */
@@ -184,13 +256,13 @@
   async function loadWasm() {
     const key = `zxing_reader_${ZXING_VERSION}`;
     const cached = await idbGet(key);
-    if (cached && cached.byteLength > 100000) return cached;
+    if (cached && cached.byteLength > 100000) return toArrayBuffer(cached);
     let buf;
     try {
-      buf = toArrayBuffer(await gmRequest(WASM_URL, 'arraybuffer'));
+      buf = toArrayBuffer(await gmRequest(WASM_URL, 'arraybuffer', WASM_TIMEOUT_MS));
     } catch (e) {
       log('GM download of decoder failed, trying fetch()', e);
-      const res = await fetch(WASM_URL);
+      const res = await fetchWithTimeout(WASM_URL, {}, WASM_TIMEOUT_MS);
       if (!res.ok) throw new Error(`decoder download failed: HTTP ${res.status}`);
       buf = await res.arrayBuffer();
     }
@@ -227,17 +299,22 @@
         zxErr = new Error('zxing library did not load (@require)');
       }
       if ('BarcodeDetector' in window) {
-        const supported = await window.BarcodeDetector.getSupportedFormats();
-        const formats = ['code_128', 'itf', 'qr_code'].filter((f) => supported.includes(f));
-        if (formats.length) {
-          const det = new window.BarcodeDetector({ formats });
-          status.decoder = `ready (built-in; zxing failed: ${zxErr && zxErr.message})`;
-          updatePanel();
-          return { read: async (imageData) => (await det.detect(imageData)).map((b) => b.rawValue) };
+        try {
+          const supported = await window.BarcodeDetector.getSupportedFormats();
+          const formats = ['code_128', 'itf', 'qr_code'].filter((f) => supported.includes(f));
+          if (formats.length) {
+            const det = new window.BarcodeDetector({ formats });
+            status.decoder = `ready (built-in; zxing failed: ${zxErr && zxErr.message})`;
+            updatePanel();
+            return { read: async (imageData) => (await det.detect(imageData)).map((b) => b.rawValue) };
+          }
+        } catch (e) {
+          warn('built-in BarcodeDetector failed', e);
         }
       }
       status.decoder = `FAILED: ${zxErr && zxErr.message}`;
       updatePanel();
+      decoderPromise = null; // allow subsequent retries if network recovers
       throw zxErr || new Error('no barcode decoder available');
     })();
     return decoderPromise;
@@ -248,13 +325,21 @@
   // ---------------------------------------------------------------------------
   const work = document.createElement('canvas');
   const wctx = work.getContext('2d', { willReadFrequently: true });
+  let activeScans = 0;
+
+  function releaseWorkCanvas() {
+    if (activeScans === 0) {
+      work.width = 0;
+      work.height = 0;
+    }
+  }
 
   function loadImg(url) {
     return new Promise((resolve, reject) => {
       const img = new Image();
       img.crossOrigin = 'anonymous'; // i.ebayimg.com sends Access-Control-Allow-Origin: *
       img.decoding = 'async';
-      const timer = setTimeout(() => { img.src = ''; reject(new Error('image load timed out')); }, 30000);
+      const timer = setTimeout(() => { img.src = ''; reject(new Error('image load timed out')); }, IMG_TIMEOUT_MS);
       img.onload = () => { clearTimeout(timer); resolve(img); };
       img.onerror = () => { clearTimeout(timer); reject(new Error('image failed to load')); };
       img.src = url;
@@ -272,18 +357,50 @@
     }
   }
 
+  async function decodePhotoBlob(buf) {
+    const blob = new Blob([buf]);
+    if (typeof createImageBitmap === 'function') {
+      const bmp = await createImageBitmap(blob);
+      return { src: bmp, w: bmp.width, h: bmp.height, release: () => bmp.close && bmp.close() };
+    }
+    const blobUrl = URL.createObjectURL(blob);
+    try {
+      const img = await loadImg(blobUrl);
+      return { src: img, w: img.naturalWidth, h: img.naturalHeight, release: () => { img.src = ''; URL.revokeObjectURL(blobUrl); } };
+    } catch (e) {
+      URL.revokeObjectURL(blobUrl);
+      throw e;
+    }
+  }
+
   /** Full-size listing photo as something drawable on a canvas. */
   async function loadPhoto(imgId) {
-    const url = imgUrl(imgId);
+    const webpUrl = imgUrl(imgId, 'webp');
     try {
-      const img = await loadImg(url);
-      if (canReadPixels(img)) return { src: img, w: img.naturalWidth, h: img.naturalHeight, release: () => { img.src = ''; } };
+      const img = await loadImg(webpUrl);
+      if (canReadPixels(img)) {
+        return { src: img, w: img.naturalWidth, h: img.naturalHeight, release: () => { img.src = ''; } };
+      }
+      img.src = '';
     } catch (e) {
       log('plain image load failed, falling back to GM request', imgId, e);
     }
-    const buf = toArrayBuffer(await gmRequest(url, 'arraybuffer'));
-    const bmp = await createImageBitmap(new Blob([buf], { type: 'image/webp' }));
-    return { src: bmp, w: bmp.width, h: bmp.height, release: () => bmp.close && bmp.close() };
+    try {
+      const buf = toArrayBuffer(await gmRequest(webpUrl, 'arraybuffer', IMG_TIMEOUT_MS));
+      return await decodePhotoBlob(buf);
+    } catch (e) {
+      // Some older eBay photos only exist as .jpg, not .webp.
+      if (e && e.httpStatus === 404) {
+        const jpgUrl = imgUrl(imgId, 'jpg');
+        try {
+          const buf = toArrayBuffer(await gmRequest(jpgUrl, 'arraybuffer', IMG_TIMEOUT_MS));
+          return await decodePhotoBlob(buf);
+        } catch {
+          throw e; // preserve original 404 error
+        }
+      }
+      throw e;
+    }
   }
 
   /** Crop region r (source pixels) scaled by `scale` -> ImageData. `sharp` uses a Lanczos-3 resample (crisper bars). */
@@ -316,29 +433,37 @@
   function lanczosGray(img, w, h) {
     const { width: sw, height: sh, data } = img;
     const gray = new Float32Array(sw * sh);
-    for (let i = 0, j = 0; i < gray.length; i++, j += 4) gray[i] = 0.299 * data[j] + 0.587 * data[j + 1] + 0.114 * data[j + 2];
+    for (let i = 0, j = 0; i < gray.length; i++, j += 4) {
+      gray[i] = 0.299 * data[j] + 0.587 * data[j + 1] + 0.114 * data[j + 2];
+    }
     const kernel = (x) => {
       if (x === 0) return 1;
       if (x <= -3 || x >= 3) return 0;
       const px = Math.PI * x;
       return (3 * Math.sin(px) * Math.sin(px / 3)) / (px * px);
     };
-    // Precompute 1-D weights for one axis.
     const weights = (srcLen, dstLen) => {
       const ratio = srcLen / dstLen;
       const support = 3 * Math.max(1, ratio);
       const fscale = Math.max(1, ratio);
-      const idx = [];
-      const wts = [];
+      const idx = new Int32Array(dstLen);
+      const wts = new Array(dstLen);
       for (let d = 0; d < dstLen; d++) {
         const center = (d + 0.5) * ratio - 0.5;
         const lo = Math.max(0, Math.ceil(center - support));
         const hi = Math.min(srcLen - 1, Math.floor(center + support));
+        const len = hi - lo + 1;
+        const ws = new Float32Array(len);
         let sum = 0;
-        const ws = [];
-        for (let s = lo; s <= hi; s++) { const v = kernel((s - center) / fscale); ws.push(v); sum += v; }
-        idx.push(lo);
-        wts.push(ws.map((v) => v / (sum || 1)));
+        for (let k = 0; k < len; k++) {
+          const v = kernel((lo + k - center) / fscale);
+          ws[k] = v;
+          sum += v;
+        }
+        const inv = 1 / (sum || 1);
+        for (let k = 0; k < len; k++) ws[k] *= inv;
+        idx[d] = lo;
+        wts[d] = ws;
       }
       return { idx, wts };
     };
@@ -346,12 +471,13 @@
     const tmp = new Float32Array(w * sh);
     for (let y = 0; y < sh; y++) {
       const row = y * sw;
+      const dstRow = y * w;
       for (let x = 0; x < w; x++) {
         const lo = hx.idx[x];
         const ws = hx.wts[x];
         let acc = 0;
         for (let k = 0; k < ws.length; k++) acc += gray[row + lo + k] * ws[k];
-        tmp[y * w + x] = acc;
+        tmp[dstRow + x] = acc;
       }
     }
     const vy = weights(sh, h);
@@ -415,33 +541,53 @@
   /**
    * Try progressively more expensive crops/scales until a cert barcode is read.
    * Order chosen from an in-browser test on 60 real listings (55/60 read; the cheap first step alone reads 39).
-   * Steps: [region, scale, sharp (Lanczos) resample, extra zxing options]
    */
   async function scanPhoto(imgId) {
     const dec = await getDecoder();
     const photo = await loadPhoto(imgId);
+    activeScans++;
     try {
       const W = photo.w;
       const H = photo.h;
-      const full = { x: 0, y: 0, w: W, h: H };
       const top = { x: 0, y: 0, w: W, h: Math.round(H * 0.4) };
-      const label = findLabel(photo.src, W, H);
-      const plan = [
-        [top, 1, false],
-        [top, 1.5, true],
-        [top, 1.25, true],
-      ];
-      if (label) plan.push([label, 2.5, true], [label, 2, false]);
-      plan.push([full, 1.5, false, { tryRotate: true }]);
-      for (const [region, scale, sharp, extra] of plan) {
+      const full = { x: 0, y: 0, w: W, h: H };
+
+      const tryStep = async (region, scale, sharp, extra) => {
         const texts = await dec.read(grab(photo.src, region, scale, sharp), extra);
-        const certs = [...new Set(texts.map(certFromBarcode).filter(Boolean))];
+        return [...new Set(texts.map(certFromBarcode).filter(Boolean))];
+      };
+
+      for (const [region, scale, sharp] of [[top, 1, false], [top, 1.5, true], [top, 1.25, true]]) {
+        const certs = await tryStep(region, scale, sharp);
         if (certs.length) return certs;
         await sleep(0); // let the page breathe between attempts
+      }
+
+      // Only pay for label segmentation when the top-40% crops didn't decode.
+      const label = findLabel(photo.src, W, H);
+      if (label) {
+        for (const [scale, sharp] of [[2.5, true], [2, false]]) {
+          const imgData = grab(photo.src, label, scale, sharp);
+          for (const extra of [undefined, { binarizer: 'FixedThreshold' }]) {
+            const texts = await dec.read(imgData, extra);
+            const certs = [...new Set(texts.map(certFromBarcode).filter(Boolean))];
+            if (certs.length) return certs;
+          }
+          await sleep(0);
+        }
+      }
+
+      const fullData = grab(photo.src, full, 1.5, false);
+      for (const extra of [{ tryRotate: true }, { tryRotate: true, binarizer: 'FixedThreshold' }]) {
+        const texts = await dec.read(fullData, extra);
+        const certs = [...new Set(texts.map(certFromBarcode).filter(Boolean))];
+        if (certs.length) return certs;
       }
       return [];
     } finally {
       photo.release();
+      activeScans--;
+      releaseWorkCanvas();
     }
   }
 
@@ -455,22 +601,34 @@
     return /security measure|pardon our interruption|access denied|verify/i.test(title);
   }
 
-  function certsFromItemHtml(html) {
-    const text = html
-      .replace(/<script[\s\S]*?<\/script>/gi, ' ')
-      .replace(/<style[\s\S]*?<\/style>/gi, ' ')
-      .replace(/<[^>]+>/g, ' ')
-      .replace(/&nbsp;|&#160;/g, ' ')
-      .replace(/\s+/g, ' ');
-    const certs = new Set(certsFromLabelledText(text));
+  const EXCLUDED_ITEM_SECTIONS = 'script, style, noscript, .similar-items, [class*="merch"], [data-testid*="merch"], [class*="recommendations"]';
+
+  function extractVisibleText(doc) {
+    const root = doc.body || doc.documentElement;
+    if (!root) return '';
+    const parts = [];
+    const walker = doc.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    let node;
+    while ((node = walker.nextNode())) {
+      const parent = node.parentElement;
+      if (parent && parent.closest(EXCLUDED_ITEM_SECTIONS)) continue;
+      const t = node.nodeValue.trim();
+      if (t) parts.push(t);
+    }
+    return parts.join(' ');
+  }
+
+  function certsFromItemDoc(doc, html) {
+    const certs = new Set(certsFromLabelledText(extractVisibleText(doc)));
     // Item specifics are sometimes only present as JSON inside <script>.
-    for (const m of html.matchAll(/"Certification Number"[^0-9]{0,80}?"(\d{7,10})"/gi)) certs.add(m[1]);
+    for (const m of html.matchAll(/"Certification Number"[[\]{},\s":a-zA-Z_-]{0,120}?"(\d{7,10})"/gi)) {
+      certs.add(m[1]);
+    }
     return [...certs];
   }
 
   /** Photo ids from the listing's own gallery only (never "similar items" further down the page). */
-  function galleryImageIds(html) {
-    const doc = new DOMParser().parseFromString(html, 'text/html');
+  function galleryImageIds(doc) {
     const ids = [];
     const add = (list) => list.forEach((id) => { if (!ids.includes(id)) ids.push(id); });
     const gallerySel = [
@@ -502,24 +660,30 @@
 
   async function fetchItemPage(itemId) {
     const url = `https://www.ebay.com/itm/${itemId}`;
-    const res = await fetch(url, { credentials: 'include' });
+    const res = await fetchWithTimeout(url, { credentials: 'include' }, ITEM_TIMEOUT_MS);
     const html = await res.text();
     if (looksLikeBotCheck(res, html)) {
       const e = new Error('eBay asked for a verification check');
       e.botCheck = true;
       throw e;
     }
-    if (!res.ok) throw new Error(`listing page HTTP ${res.status}`);
+    if (!res.ok) {
+      const e = new Error(`listing page HTTP ${res.status}`);
+      e.httpStatus = res.status;
+      throw e;
+    }
     return html;
   }
 
-  async function deepScan(itemId, mainImgId) {
+  async function deepScan(itemId, triedImgIds) {
     const html = await fetchItemPage(itemId);
-    const fromText = certsFromItemHtml(html);
+    const doc = new DOMParser().parseFromString(html, 'text/html');
+    const fromText = certsFromItemDoc(doc, html);
     if (fromText.length) return { c: fromText, s: 'listing details' };
-    const photos = galleryImageIds(html).filter((id) => id !== mainImgId).slice(0, MAX_DEEP_PHOTOS);
-    for (let i = 0; i < photos.length; i++) {
-      const certs = await scanPhoto(photos[i]);
+    const tried = new Set(triedImgIds || []);
+    const photos = galleryImageIds(doc).filter((id) => !tried.has(id)).slice(0, MAX_DEEP_PHOTOS);
+    for (const photoId of photos) {
+      const certs = await scanPhoto(photoId);
       if (certs.length) return { c: certs, s: 'another listing photo' };
     }
     return { c: [], s: null };
@@ -538,7 +702,7 @@
         Promise.resolve()
           .then(job)
           .catch((e) => warn('job failed', e))
-          .then(() => sleep(gapMs))
+          .then(() => (gapMs > 0 ? sleep(gapMs) : undefined))
           .then(() => { running--; pump(); updatePanel(); });
       }
     };
@@ -560,26 +724,35 @@
   const inflight = new Map(); // itemId -> 'scan' | 'deep'
 
   let saveTimer = null;
+  function flushCache() {
+    if (!saveTimer) return;
+    clearTimeout(saveTimer);
+    saveTimer = null;
+    const keys = Object.keys(cache);
+    if (keys.length > CACHE_MAX) {
+      keys
+        .sort((a, b) => (cache[a].t || 0) - (cache[b].t || 0))
+        .slice(0, keys.length - CACHE_MAX)
+        .forEach((k) => delete cache[k]);
+    }
+    store.set('cache', cache);
+  }
+
   function saveCacheSoon() {
     clearTimeout(saveTimer);
-    saveTimer = setTimeout(() => {
-      const keys = Object.keys(cache);
-      if (keys.length > CACHE_MAX) {
-        keys.sort((a, b) => cache[a].t - cache[b].t).slice(0, keys.length - CACHE_MAX).forEach((k) => delete cache[k]);
-      }
-      store.set('cache', cache);
-    }, 1500);
+    saveTimer = setTimeout(flushCache, 1500);
   }
 
   function setResult(itemId, patch) {
     cache[itemId] = { ...(cache[itemId] || { c: [] }), ...patch, t: Date.now() };
     saveCacheSoon();
-    (recsById.get(itemId) || []).forEach((rec) => { rec.view = 'result'; render(rec); });
+    (recsById.get(itemId) || []).forEach((rec) => { rec.view = 'result'; rec.msg = ''; render(rec); });
     updatePanel();
   }
 
-  function setView(itemId, view, msg) {
+  function setView(itemId, view, msg = '') {
     (recsById.get(itemId) || []).forEach((rec) => { rec.view = view; rec.msg = msg; render(rec); });
+    updatePanel();
   }
 
   function inRange(cert) {
@@ -590,59 +763,119 @@
   }
 
   // ---------------------------------------------------------------------------
-  // Finding listing cards on the page (layout-agnostic: any small container with one /itm/ link + a photo)
+  // Finding listing cards on the page (layout-agnostic: single /itm/ listing container)
   // ---------------------------------------------------------------------------
   const ITEM_RE = /\/itm\/(?:[^/?#]*\/)?(\d{9,15})(?:[/?#]|$)/;
+  const CARD_MARKER_SEL = '.s-card, .s-item, .su-item-card, .s-item-card';
+  const TITLE_SEL = '.s-card__title, .s-item__title, .su-item-card__title, [role="heading"]';
+  const MEDIA_SEL = '.su-card-container__media, .s-card__media-wrapper, .su-media-container, .s-item__image-section, .s-item__image';
 
   function itemIdOf(a) {
     const m = (a.getAttribute('href') || '').match(ITEM_RE);
     return m ? m[1] : null;
   }
 
-  function cardImageId(card) {
-    for (const el of card.querySelectorAll('img, source')) {
-      for (const attr of el.attributes) {
-        const ids = imageIdsIn(attr.value);
-        if (ids.length) return ids[0];
+  function singleItemId(elNode, itemId) {
+    const ids = new Set();
+    for (const a of elNode.querySelectorAll('a[href*="/itm/"]')) {
+      const id = itemIdOf(a);
+      if (id) {
+        ids.add(id);
+        if (ids.size > 1) return false;
       }
     }
-    return null;
+    return ids.size === 1 && ids.has(itemId);
   }
 
-  /** The whole listing card for a link: the OUTERMOST ancestor that still contains only this one listing.
-   *  (eBay photo carousels put each photo in its own <li>, so the nearest <li> is not the card.) */
+  /** All eBay photo ids present on a card (img/source attributes + link `hash=...:g:<id>` fallback). */
+  function cardImageIds(card) {
+    const ids = [];
+    const add = (id) => { if (id && !ids.includes(id)) ids.push(id); };
+    for (const node of card.querySelectorAll('img, source')) {
+      for (const attr of node.attributes) imageIdsIn(attr.value).forEach(add);
+    }
+    for (const a of card.querySelectorAll('a[href*="/itm/"]')) {
+      const m = (a.getAttribute('href') || '').match(HASH_G_RE);
+      if (m) add(m[1]);
+    }
+    return ids;
+  }
+
+  /** The whole listing card for a link: avoids picking an inner carousel photo slide <li>. */
   function cardFor(a, itemId) {
-    const marked = a.closest('[data-listingid], .s-card, .s-item, .su-item-card, .s-item-card');
-    if (marked && !marked.closest('.carousel__list')) return marked;
+    const byId = a.closest('[data-listingid]');
+    if (byId && singleItemId(byId, itemId)) return byId;
+    const marked = a.closest(CARD_MARKER_SEL);
+    if (marked && singleItemId(marked, itemId)) return marked;
     let best = null;
-    for (let el = a.parentElement; el && el !== document.body; el = el.parentElement) {
-      const ids = new Set([...el.querySelectorAll('a[href*="/itm/"]')].map(itemIdOf).filter(Boolean));
-      if (ids.size !== 1 || !ids.has(itemId)) break;
-      if (el.tagName === 'LI' || el.matches('[data-listingid]')) best = el;
+    for (let cur = a.parentElement; cur && cur !== document.body; cur = cur.parentElement) {
+      if (!singleItemId(cur, itemId)) break;
+      if (cur.tagName === 'LI' || cur.matches('[data-listingid]')) best = cur;
     }
     return best;
   }
 
+  function isNearViewport(node) {
+    const r = node.getBoundingClientRect();
+    if (r.width === 0 && r.height === 0) return false;
+    const vh = window.innerHeight || document.documentElement.clientHeight || 0;
+    const vw = window.innerWidth || document.documentElement.clientWidth || 0;
+    return r.bottom >= -LOOKAHEAD_PX && r.top <= vh + LOOKAHEAD_PX && r.right >= 0 && r.left <= vw;
+  }
+
+  function scanVisibleIdle() {
+    recsById.forEach((recs) => {
+      for (const rec of recs) {
+        if (!rec.el.isConnected) continue;
+        if (rec.view === 'idle' && isNearViewport(rec.el)) {
+          io.unobserve(rec.el);
+          start(rec);
+        } else if (rec.view === 'waitingImg' && cardImageIds(rec.el).length) {
+          start(rec);
+        }
+      }
+    });
+  }
+
+  function pruneDisconnected() {
+    recsById.forEach((recs, id) => {
+      for (let i = recs.length - 1; i >= 0; i--) {
+        if (!recs[i].el.isConnected) {
+          io.unobserve(recs[i].el);
+          recs.splice(i, 1);
+        }
+      }
+      if (!recs.length) recsById.delete(id);
+    });
+  }
+
   function findCards() {
-    // Re-attach badges that eBay wiped while re-rendering a card.
+    pruneDisconnected();
+    // Re-attach badges that eBay wiped while hydrating/re-rendering a card.
     recsById.forEach((recs) => recs.forEach((rec) => {
-      if (rec.el.isConnected && rec.badge && !rec.badge.isConnected) { mountBadge(rec); }
+      if (rec.el.isConnected && (!rec.badge || !rec.badge.isConnected)) mountBadge(rec);
     }));
     for (const a of document.querySelectorAll('a[href*="/itm/"]')) {
       const itemId = itemIdOf(a);
       if (!itemId || a.closest('[aria-hidden="true"], #psa-cf-panel')) continue;
       const card = cardFor(a, itemId);
       if (!card || elToRec.has(card)) continue;
-      const ids = new Set([...card.querySelectorAll('a[href*="/itm/"]')].map(itemIdOf).filter(Boolean));
-      if (ids.size !== 1) continue; // a carousel/section, not a single listing
-      const titleEl = card.querySelector('.s-card__title, .s-item__title, [role="heading"]');
-      const rec = { el: card, itemId, title: (titleEl || a).textContent.trim(), view: 'idle', msg: '' };
+      const titleEl = card.querySelector(TITLE_SEL);
+      const rec = {
+        el: card,
+        itemId,
+        title: (titleEl || a).textContent.trim(),
+        view: 'idle',
+        msg: '',
+        noImgTries: 0,
+      };
       elToRec.set(card, rec);
       if (!recsById.has(itemId)) recsById.set(itemId, []);
       recsById.get(itemId).push(rec);
       mountBadge(rec);
       io.observe(card);
     }
+    scanVisibleIdle();
     updatePanel();
   }
 
@@ -651,28 +884,34 @@
       if (!e.isIntersecting) continue;
       io.unobserve(e.target);
       const rec = elToRec.get(e.target);
-      if (rec) start(rec);
+      if (rec && rec.el.isConnected) start(rec);
     }
-  }, { rootMargin: LOOKAHEAD });
+  }, { rootMargin: `${LOOKAHEAD_PX}px 0px` });
 
   // ---------------------------------------------------------------------------
   // Per-listing workflow
   // ---------------------------------------------------------------------------
   function isFresh(entry) {
-    return entry.c.length > 0 || Date.now() - entry.t < NEG_TTL_MS;
+    return entry && Array.isArray(entry.c) && (entry.c.length > 0 || Date.now() - (entry.t || 0) < NEG_TTL_MS);
   }
 
   function start(rec) {
     const { itemId } = rec;
-    const imgId = cardImageId(rec.el);
+    const imgIds = cardImageIds(rec.el);
+    const imgId = imgIds[0] || null;
     const cached = cache[itemId];
     if (cached && isFresh(cached) && (!imgId || !cached.i || cached.i === imgId)) {
       rec.view = 'result';
+      rec.msg = '';
       render(rec);
-      if (!cached.c.length && !cached.d && settings.deep) enqueueDeep(itemId);
+      if (!cached.c.length && !cached.d && settings.deep) enqueueDeep(itemId, imgIds);
       return;
     }
-    if (inflight.has(itemId)) return; // another card for the same listing is already being scanned
+    if (inflight.has(itemId)) {
+      const active = (recsById.get(itemId) || []).find((r) => r !== rec && r.view !== 'idle');
+      if (active) { rec.view = active.view; rec.msg = active.msg; render(rec); }
+      return;
+    }
     const fromTitle = certsFromLabelledText(rec.title);
     if (fromTitle.length) {
       setResult(itemId, { c: fromTitle, s: 'listing title', i: imgId });
@@ -686,20 +925,47 @@
   async function scanMain(rec) {
     const { itemId } = rec;
     try {
-      let imgId = cardImageId(rec.el);
-      for (let i = 0; !imgId && i < 5; i++) { await sleep(800); imgId = cardImageId(rec.el); } // lazy-loaded thumbnails
-      if (!imgId) {
-        // Photo not rendered yet: free the slot and retry when the card scrolls into view again.
+      let imgIds = cardImageIds(rec.el);
+      for (let i = 0; !imgIds.length && i < 3; i++) {
+        await sleep(500);
+        imgIds = cardImageIds(rec.el);
+      }
+      if (!imgIds.length) {
         inflight.delete(itemId);
-        setView(itemId, 'idle');
-        io.observe(rec.el);
+        rec.noImgTries = (rec.noImgTries || 0) + 1;
+        if (rec.noImgTries < MAX_NO_IMG_TRIES) {
+          // Wait for a DOM mutation (e.g. lazy image load) instead of spinning IntersectionObserver.
+          setView(itemId, 'waitingImg');
+          return;
+        }
+        setResult(itemId, { c: [], s: null, i: null, d: false });
+        if (settings.deep) enqueueDeep(itemId, []);
         return;
       }
+
       setView(itemId, 'scanning');
-      const certs = await scanPhoto(imgId);
-      setResult(itemId, { c: certs, s: certs.length ? 'barcode in main photo' : null, i: imgId, d: false });
+      const tried = [];
+      let certs = [];
+      let source = null;
+      const toTry = imgIds.slice(0, MAX_DEEP_PHOTOS + 1);
+      for (let i = 0; i < toTry.length; i++) {
+        tried.push(toTry[i]);
+        try {
+          certs = await scanPhoto(toTry[i]);
+          if (certs.length) {
+            source = i === 0 ? 'barcode in main photo' : 'another card photo';
+            break;
+          }
+        } catch (e) {
+          if (i === 0 && toTry.length === 1) throw e;
+          log('card photo scan failed', itemId, toTry[i], e);
+          if (i === toTry.length - 1 && !certs.length) throw e;
+        }
+      }
+
+      setResult(itemId, { c: certs, s: source, i: imgIds[0], d: false });
       inflight.delete(itemId);
-      if (!certs.length && settings.deep) enqueueDeep(itemId);
+      if (!certs.length && settings.deep) enqueueDeep(itemId, tried);
     } catch (e) {
       inflight.delete(itemId);
       warn('scan failed', itemId, e);
@@ -707,24 +973,35 @@
     }
   }
 
-  function enqueueDeep(itemId) {
+  function enqueueDeep(itemId, triedImgIds) {
     if (inflight.has(itemId) || status.deepPaused) return;
     inflight.set(itemId, 'deep');
     setView(itemId, 'deepQueued');
     deepQueue.push(async () => {
       try {
-        if (status.deepPaused) { setView(itemId, 'result'); return; }
+        if (status.deepPaused || !settings.deep) { setView(itemId, 'result'); return; }
         setView(itemId, 'deep');
-        const r = await deepScan(itemId, cache[itemId] && cache[itemId].i);
+        const tried = triedImgIds && triedImgIds.length
+          ? triedImgIds
+          : cache[itemId] && cache[itemId].i
+            ? [cache[itemId].i]
+            : [];
+        const r = await deepScan(itemId, tried);
         setResult(itemId, { c: r.c, s: r.s, d: true });
       } catch (e) {
-        if (e.botCheck) {
+        if (e && e.botCheck) {
           status.deepPaused = true;
           status.notice = 'eBay asked for a verification check, so listing checks are paused. Open any listing normally to clear it, then reload this page.';
+          warn('deep scan paused (bot check)', itemId, e);
+          setView(itemId, 'result');
+        } else if (e && (e.httpStatus === 404 || e.httpStatus === 410)) {
+          warn('deep scan failed', itemId, e);
+          setResult(itemId, { c: [], s: null, d: true, e: e.message });
+        } else {
+          // Transient network/timeout/5xx error: keep tappable to retry without poisoning the cache.
+          warn('deep scan failed (transient)', itemId, e);
+          setView(itemId, 'error', e && e.message ? e.message : 'listing check failed');
         }
-        warn('deep scan failed', itemId, e);
-        if (e.botCheck) setView(itemId, 'result');
-        else setResult(itemId, { c: [], s: null, d: true, e: e.message });
       } finally {
         inflight.delete(itemId);
         updatePanel();
@@ -762,6 +1039,7 @@
   #psa-cf-panel input[type=text]{width:100%;box-sizing:border-box;font-size:16px;padding:6px 8px;border:1px solid #d0d7de;border-radius:6px}
   #psa-cf-panel .psa-cf-check{display:flex;gap:8px;align-items:flex-start;font-weight:400;margin-top:12px}
   #psa-cf-panel .psa-cf-hint{color:#59636e;font-size:12px;margin-top:4px}
+  #psa-cf-panel .psa-cf-warn{color:#9a6700;font-size:12px;margin-top:4px}
   #psa-cf-panel .psa-cf-stats{margin-top:12px;font-size:13px}
   #psa-cf-panel .psa-cf-notice{margin-top:8px;font-size:13px;color:#9a6700}
   #psa-cf-panel .psa-cf-buttons{display:flex;gap:8px;margin-top:12px}
@@ -769,6 +1047,7 @@
   `;
 
   function injectCss() {
+    if (document.getElementById('psa-cf-style')) return;
     const style = document.createElement('style');
     style.id = 'psa-cf-style';
     style.textContent = CSS;
@@ -776,7 +1055,9 @@
   }
 
   function mountBadge(rec) {
-    const media = rec.el.querySelector('.su-card-container__media, .s-card__media-wrapper, .su-media-container, .s-item__image-section, .s-item__image');
+    // Remove any stale badges left over from cloned cards or saved DOM snapshots.
+    rec.el.querySelectorAll('psa-cf-badge').forEach((n) => { if (n !== rec.badge) n.remove(); });
+    const media = rec.el.querySelector(MEDIA_SEL);
     const img = rec.el.querySelector('img');
     const link = img && img.closest('a');
     const host = media || (link && rec.el.contains(link) && link.parentElement ? link.parentElement : img ? img.parentElement : rec.el);
@@ -790,9 +1071,15 @@
       const entry = cache[rec.itemId];
       if (rec.view === 'result' && entry && !entry.c.length && !entry.d && !inflight.has(rec.itemId)) {
         status.deepPaused = false;
-        enqueueDeep(rec.itemId);
+        enqueueDeep(rec.itemId, cardImageIds(rec.el));
       } else if (rec.view === 'error') {
-        start(rec);
+        if (entry && !entry.c.length && !entry.d) {
+          status.deepPaused = false;
+          enqueueDeep(rec.itemId, cardImageIds(rec.el));
+        } else {
+          rec.noImgTries = 0;
+          start(rec);
+        }
       }
     });
     host.appendChild(badge);
@@ -805,40 +1092,62 @@
     if (!b) return;
     const entry = cache[rec.itemId];
     let cls = '';
-    let html = '';
     let title = '';
+    const nodes = [];
     switch (rec.view) {
       case 'idle':
-      case 'queued': html = 'PSA…'; break;
-      case 'scanning': html = 'Reading cert…'; break;
-      case 'deepQueued': html = 'No cert in photo · checking listing soon…'; break;
-      case 'deep': html = 'Checking listing…'; break;
-      case 'error': cls = 'psa-cf-error psa-cf-tap'; html = 'Error · tap to retry'; title = rec.msg || ''; break;
+      case 'queued':
+      case 'waitingImg':
+        nodes.push('PSA…');
+        break;
+      case 'scanning':
+        nodes.push('Reading cert…');
+        break;
+      case 'deepQueued':
+        nodes.push('No cert in photo · checking listing soon…');
+        break;
+      case 'deep':
+        nodes.push('Checking listing…');
+        break;
+      case 'error':
+        cls = 'psa-cf-error psa-cf-tap';
+        nodes.push('Error · tap to retry');
+        title = rec.msg || '';
+        break;
       default: {
-        if (!entry) { html = 'PSA…'; break; }
+        if (!entry) {
+          nodes.push('PSA…');
+          break;
+        }
         if (entry.c.length) {
           const flags = entry.c.map(inRange);
           const anyMatch = flags.some((f) => f === true);
           cls = flags[0] === null ? 'psa-cf-norange' : anyMatch ? 'psa-cf-match' : 'psa-cf-nomatch';
           const prefix = flags[0] === null ? 'Cert' : anyMatch ? '✓ In range' : '✗ Out of range';
-          const links = entry.c
-            .map((c) => `<a href="https://www.psacard.com/cert/${c}" target="_blank" rel="noopener noreferrer">${c}</a>`)
-            .join(', ');
-          html = `${prefix}: ${links}`;
+          nodes.push(`${prefix}: `);
+          entry.c.forEach((c, idx) => {
+            if (idx > 0) nodes.push(', ');
+            const safeCert = String(c).replace(/[^\d]/g, '');
+            nodes.push(el('a', {
+              href: `https://www.psacard.com/cert/${safeCert}`,
+              target: '_blank',
+              rel: 'noopener noreferrer',
+            }, safeCert));
+          });
           title = `Found via ${entry.s || 'scan'}. Tap the number to verify on psacard.com.`;
         } else if (entry.d) {
           cls = 'psa-cf-none';
-          html = 'No cert found';
+          nodes.push('No cert found');
           title = 'No readable barcode in the photos and no cert number in the listing details.';
         } else {
           cls = 'psa-cf-none psa-cf-tap';
-          html = status.deepPaused ? 'No cert in photo (listing checks paused)' : 'No cert in photo · tap to check listing';
+          nodes.push(status.deepPaused ? 'No cert in photo (listing checks paused)' : 'No cert in photo · tap to check listing');
         }
       }
     }
-    b.className = `psa-cf-badge ${cls}`;
+    b.className = cls ? `psa-cf-badge ${cls}` : 'psa-cf-badge';
     b.title = title;
-    b.innerHTML = html;
+    b.replaceChildren(...nodes.map((n) => (typeof n === 'string' ? document.createTextNode(n) : n)));
     rec.el.classList.toggle('psa-cf-card-match', b.classList.contains('psa-cf-match'));
     rec.el.classList.toggle('psa-cf-card-nomatch', b.classList.contains('psa-cf-nomatch'));
   }
@@ -850,6 +1159,7 @@
   // ---------------------------------------------------------------------------
   let fab = null;
   let panel = null;
+  let ui = null;
 
   function parseCert(v) {
     const d = String(v || '').replace(/[^\d]/g, '');
@@ -857,52 +1167,70 @@
   }
 
   function buildPanel() {
-    fab = document.createElement('button');
-    fab.id = 'psa-cf-fab';
-    fab.type = 'button';
-    fab.textContent = 'PSA';
-    panel = document.createElement('div');
-    panel.id = 'psa-cf-panel';
-    panel.hidden = true;
-    panel.innerHTML = `
-      <h2>PSA Cert Finder</h2>
-      <div class="psa-cf-row">
-        <div><label for="psa-cf-min">Cert from</label><input id="psa-cf-min" type="text" inputmode="numeric" placeholder="no minimum" autocomplete="off"></div>
-        <div><label for="psa-cf-max">Cert to</label><input id="psa-cf-max" type="text" inputmode="numeric" placeholder="no maximum" autocomplete="off"></div>
-      </div>
-      <div class="psa-cf-hint">Only "to" = below that number. Only "from" = above it. Both = between (inclusive). Neither = just show certs.</div>
-      <label class="psa-cf-check"><input id="psa-cf-deep" type="checkbox"> <span>If the main photo has no readable cert, check the listing page and its other photos (slower).</span></label>
-      <div class="psa-cf-stats"></div>
-      <div class="psa-cf-notice"></div>
-      <div class="psa-cf-buttons"><button type="button" id="psa-cf-clear">Clear saved results</button><button type="button" id="psa-cf-close">Close</button></div>
-    `;
+    fab = el('button', { id: 'psa-cf-fab', type: 'button' }, 'PSA');
+    const minInput = el('input', { id: 'psa-cf-min', type: 'text', inputmode: 'numeric', placeholder: 'no minimum', autocomplete: 'off' });
+    const maxInput = el('input', { id: 'psa-cf-max', type: 'text', inputmode: 'numeric', placeholder: 'no maximum', autocomplete: 'off' });
+    const rangeWarn = el('div', { className: 'psa-cf-warn', hidden: true });
+    const deepInput = el('input', { id: 'psa-cf-deep', type: 'checkbox' });
+    const statsEl = el('div', { className: 'psa-cf-stats' });
+    const noticeEl = el('div', { className: 'psa-cf-notice' });
+    const clearBtn = el('button', { type: 'button', id: 'psa-cf-clear' }, 'Clear saved results');
+    const closeBtn = el('button', { type: 'button', id: 'psa-cf-close' }, 'Close');
+
+    panel = el(
+      'div',
+      { id: 'psa-cf-panel', hidden: true },
+      el('h2', null, 'PSA Cert Finder'),
+      el(
+        'div',
+        { className: 'psa-cf-row' },
+        el('div', null, el('label', { htmlFor: 'psa-cf-min' }, 'Cert from'), minInput),
+        el('div', null, el('label', { htmlFor: 'psa-cf-max' }, 'Cert to'), maxInput),
+      ),
+      el('div', { className: 'psa-cf-hint' }, 'Only "to" = below that number. Only "from" = above it. Both = between (inclusive). Neither = just show certs.'),
+      rangeWarn,
+      el('label', { className: 'psa-cf-check' }, deepInput, el('span', null, 'If the main photo has no readable cert, check the listing page and its other photos (slower).')),
+      statsEl,
+      noticeEl,
+      el('div', { className: 'psa-cf-buttons' }, clearBtn, closeBtn),
+    );
     document.body.append(panel, fab);
-    const $ = (id) => panel.querySelector(id);
-    $('#psa-cf-min').value = settings.min ?? '';
-    $('#psa-cf-max').value = settings.max ?? '';
-    $('#psa-cf-deep').checked = settings.deep;
+    ui = { minInput, maxInput, rangeWarn, deepInput, statsEl, noticeEl };
+
+    minInput.value = settings.min ?? '';
+    maxInput.value = settings.max ?? '';
+    deepInput.checked = settings.deep;
+
     fab.addEventListener('click', () => { panel.hidden = !panel.hidden; updatePanel(); });
-    $('#psa-cf-close').addEventListener('click', () => { panel.hidden = true; });
+    closeBtn.addEventListener('click', () => { panel.hidden = true; });
+
     const onRange = () => {
-      settings.min = parseCert($('#psa-cf-min').value);
-      settings.max = parseCert($('#psa-cf-max').value);
+      settings.min = parseCert(minInput.value);
+      settings.max = parseCert(maxInput.value);
       store.set('settings', settings);
       renderAll();
       updatePanel();
     };
-    $('#psa-cf-min').addEventListener('input', onRange);
-    $('#psa-cf-max').addEventListener('input', onRange);
-    $('#psa-cf-deep').addEventListener('change', (e) => {
+    minInput.addEventListener('input', onRange);
+    maxInput.addEventListener('input', onRange);
+
+    deepInput.addEventListener('change', (e) => {
       settings.deep = e.target.checked;
       store.set('settings', settings);
       if (settings.deep) {
         status.deepPaused = false;
-        Object.keys(cache).forEach((id) => { if (recsById.has(id) && !cache[id].c.length && !cache[id].d) enqueueDeep(id); });
+        Object.keys(cache).forEach((id) => {
+          if (recsById.has(id) && !cache[id].c.length && !cache[id].d) enqueueDeep(id);
+        });
       }
       renderAll();
+      updatePanel();
     });
-    $('#psa-cf-clear').addEventListener('click', async () => {
+
+    clearBtn.addEventListener('click', async () => {
       if (!window.confirm('Forget all saved cert results and rescan this page?')) return;
+      clearTimeout(saveTimer);
+      saveTimer = null;
       cache = {};
       await store.set('cache', cache);
       window.location.reload();
@@ -910,17 +1238,18 @@
   }
 
   function updatePanel() {
-    if (!fab) return;
+    if (!fab || !ui) return;
     let total = 0;
     let done = 0;
     let withCert = 0;
     let matches = 0;
-    recsById.forEach((_, id) => {
+    recsById.forEach((recs, id) => {
+      const liveRec = recs.find((r) => r.el.isConnected);
+      if (!liveRec) return;
       total++;
       const e = cache[id];
       if (inflight.has(id)) return;
-      const view = (recsById.get(id) || [])[0];
-      if (view && view.view === 'error') done++;
+      if (liveRec.view === 'error') done++;
       else if (e && (e.c.length || e.d || !settings.deep || status.deepPaused)) done++;
       if (e && e.c.length) {
         withCert++;
@@ -931,31 +1260,86 @@
     const hasRange = settings.min != null || settings.max != null;
     fab.textContent = `PSA ${hasRange ? `✓${matches} · ` : ''}${done}/${total}${busy ? ' …' : ''}`;
     if (panel.hidden) return;
-    panel.querySelector('.psa-cf-stats').innerHTML =
-      `Listings checked: <b>${done}</b> of ${total}<br>Cert found: <b>${withCert}</b>` +
-      (hasRange ? ` · In range: <b>${matches}</b>` : '') +
-      `<br>Decoder: ${status.decoder}`;
-    panel.querySelector('.psa-cf-notice').textContent = status.notice;
+
+    const inverted = settings.min != null && settings.max != null && settings.min > settings.max;
+    ui.rangeWarn.hidden = !inverted;
+    if (inverted) ui.rangeWarn.textContent = 'Note: "Cert from" is greater than "Cert to", so nothing can match.';
+
+    const statsNodes = [
+      'Listings checked: ', el('b', null, done), ` of ${total}`, el('br'),
+      'Cert found: ', el('b', null, withCert),
+    ];
+    if (hasRange) statsNodes.push(' · In range: ', el('b', null, matches));
+    statsNodes.push(el('br'), `Decoder: ${status.decoder}`);
+    ui.statsEl.replaceChildren(...statsNodes.map((n) => (typeof n === 'string' ? document.createTextNode(n) : n)));
+    ui.noticeEl.textContent = status.notice;
   }
 
   // ---------------------------------------------------------------------------
-  // Boot
+  // Observers & boot
   // ---------------------------------------------------------------------------
+  function isOurNode(n) {
+    return n && n.nodeType === 1 && (n.matches('.psa-cf-badge, #psa-cf-panel, #psa-cf-fab') || !!n.closest('.psa-cf-badge, #psa-cf-panel, #psa-cf-fab'));
+  }
+
+  function isOwnMutation(m) {
+    if (isOurNode(m.target)) return true;
+    // Ignore pure insertions of our own badge/panel, but never ignore removals (e.g. eBay wiping a badge).
+    return m.type === 'childList' && m.addedNodes.length > 0 && m.removedNodes.length === 0 && [...m.addedNodes].every(isOurNode);
+  }
+
+  function loadCleanCache(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+    const out = {};
+    for (const [k, v] of Object.entries(raw)) {
+      if (v && typeof v === 'object' && Array.isArray(v.c)) out[k] = v;
+    }
+    return out;
+  }
+
   async function main() {
-    settings = { ...settings, ...(await store.get('settings', {})) };
-    cache = await store.get('cache', {});
+    const savedSettings = await store.get('settings', {});
+    if (savedSettings && typeof savedSettings === 'object') settings = { ...settings, ...savedSettings };
+    cache = loadCleanCache(await store.get('cache', {}));
     injectCss();
     buildPanel();
     findCards();
-    let t = null;
-    const ours = (n) => n.nodeType === 1 && n.closest && n.closest('.psa-cf-badge, #psa-cf-panel, #psa-cf-fab');
+
+    // Non-starving throttle: continuous DOM churn during scrolling won't delay card detection forever.
+    let findTimer = null;
+    const scheduleFindCards = () => {
+      if (findTimer) return;
+      findTimer = setTimeout(() => { findTimer = null; findCards(); }, 250);
+    };
+
     new MutationObserver((muts) => {
-      if (muts.every((m) => ours(m.target) || [...m.addedNodes].every(ours))) return; // ignore our own badge updates
-      clearTimeout(t);
-      t = setTimeout(findCards, 400);
-    }).observe(document.body, { childList: true, subtree: true });
+      if (muts.every(isOwnMutation)) return;
+      scheduleFindCards();
+    }).observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['aria-hidden', 'src', 'srcset', 'data-src', 'data-defer-load'],
+    });
+
+    // Passive scroll fallback catches cards whose IntersectionObserver was bypassed by hydration/layout shifts.
+    let scrollTimer = null;
+    const onScroll = () => {
+      if (scrollTimer) return;
+      scrollTimer = setTimeout(() => { scrollTimer = null; scanVisibleIdle(); }, 250);
+    };
+    window.addEventListener('scroll', onScroll, { passive: true });
+    window.addEventListener('pagehide', flushCache);
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') flushCache(); });
+
     getDecoder().catch(() => {}); // warm up the decoder while the first photos download
-    window.__psaCertFinder = { get cache() { return cache; }, settings: () => settings, status, recsById, _debug: { loadPhoto, findLabel, grab, getDecoder, certFromBarcode } };
+    window.__psaCertFinder = {
+      get cache() { return cache; },
+      settings: () => settings,
+      status,
+      recsById,
+      _debug: { loadPhoto, findLabel, grab, getDecoder, certFromBarcode, cardImageIds, findCards },
+    };
     log('started', { cards: recsById.size, mobile: MOBILE });
   }
 
