@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         eBay PSA Cert Finder
 // @namespace    https://github.com/jdmoorman/ebay-psa-cert-userscript
-// @version      0.2.5
+// @version      0.2.6
 // @description  Reads PSA cert numbers from listing photos on eBay search results and flags listings whose cert falls in your range.
 // @author       jdmoorman
 // @license      MIT
@@ -1212,7 +1212,7 @@
   }
 
   function buildPanel() {
-    fab = el('button', { id: 'psa-cf-fab', type: 'button' }, 'PSA');
+    fab = el('button', { id: 'psa-cf-fab', type: 'button' }, 'PSA Certs');
     const minInput = el('input', { id: 'psa-cf-min', type: 'text', inputmode: 'numeric', placeholder: 'no minimum', autocomplete: 'off' });
     const maxInput = el('input', { id: 'psa-cf-max', type: 'text', inputmode: 'numeric', placeholder: 'no maximum', autocomplete: 'off' });
     const rangeWarn = el('div', { className: 'psa-cf-warn', hidden: true });
@@ -1277,25 +1277,7 @@
   }
 
   function updatePanel() {
-    if (!fab || !ui) return;
-    let total = 0;
-    let done = 0;
-    let matches = 0;
-    recsById.forEach((recs, id) => {
-      const liveRec = recs.find((r) => r.el.isConnected);
-      if (!liveRec) return;
-      total++;
-      const e = cache[id];
-      if (inflight.has(id)) return;
-      if (liveRec.view === 'error' || liveRec.view === 'nonPsa') done++;
-      else if (e && (e.c.length || e.d || status.deepPaused)) done++;
-      if (e && e.c.length && e.c.some((c) => inRange(c) === true)) matches++;
-    });
-    const busy = scanQueue.size + deepQueue.size > 0;
-    const hasRange = settings.min != null || settings.max != null;
-    fab.textContent = `PSA ${hasRange ? `✓${matches} · ` : ''}${done}/${total}${busy ? ' …' : ''}`;
-    if (panel.hidden) return;
-
+    if (!ui || !panel || panel.hidden) return;
     const inverted = settings.min != null && settings.max != null && settings.min > settings.max;
     ui.rangeWarn.hidden = !inverted;
     if (inverted) ui.rangeWarn.textContent = 'Note: "Cert from" is greater than "Cert to", so nothing can match.';

@@ -36,8 +36,8 @@ The script lives at:
 ## Use
 
 1. Search eBay as usual (for example "pokemon psa 9").
-2. Tap the dark **PSA** button in the bottom-right corner to set **Cert from / Cert to** (only "to" = below that number; only "from" = above it; both = between; leave both empty to just show certs).
-3. Badges fill in as you scroll. When a listing's main photo has no readable barcode, the script automatically checks the listing page for a "Certification Number" field and tries up to 5 more photos. The button shows `PSA ✓matches · checked/total`.
+2. Tap the dark **PSA Certs** button in the bottom-right corner to set **Cert from / Cert to** (only "to" = below that number; only "from" = above it; both = between; leave both empty to just show certs).
+3. Badges fill in as you scroll. When a listing's main photo has no readable barcode, the script automatically checks the listing page for a "Certification Number" field and tries up to 5 more photos.
 
 Results are remembered, so revisiting a search doesn't download anything again.
 
