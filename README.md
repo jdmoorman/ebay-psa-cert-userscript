@@ -6,11 +6,11 @@ Most sellers never type the cert number into the listing, but it is printed as a
 
 | Badge | Meaning |
 |---|---|
-| **✓ In range: 172444951** (green) | Cert is inside your range |
-| **✗ Out of range: 105298234** (red) | Cert found, but outside your range |
-| **Cert: 144635724** (blue) | Cert found, no range set |
-| **No cert in photo · tap to check listing** (red) | The main photo's barcode couldn't be read; tap to check the listing page |
-| **No cert found** (red) | Not in the photos or the listing details either |
+| **✓ 172444951** (green + green card border) | Cert is inside your range |
+| **✗ Out of range: 105298234** (dimmed card) | Cert found, but outside your range |
+| **Cert: 144635724** (blue + blue card border) | Cert found, no range set |
+| **No cert in photo · tap to check listing** (dimmed card) | The main photo's barcode couldn't be read; tap to check the listing page |
+| **No cert found** (dimmed card) | Not in the photos or the listing details either |
 
 Tap the number on a badge to verify it on psacard.com.
 
@@ -36,10 +36,8 @@ The script lives at:
 ## Use
 
 1. Search eBay as usual (for example "pokemon psa 9").
-2. Tap the dark **PSA** button in the bottom-right corner.
-   - **Cert from / Cert to:** only "to" = below that number; only "from" = above it; both = between. Leave both empty to just show certs.
-   - **Check the listing page…:** when the main photo's barcode can't be read, the script opens the listing in the background, looks for a "Certification Number" field, and tries up to 5 more photos. It's slower and runs one listing at a time.
-3. Badges fill in as you scroll. The button shows `PSA ✓matches · checked/total`.
+2. Tap the dark **PSA** button in the bottom-right corner to set **Cert from / Cert to** (only "to" = below that number; only "from" = above it; both = between; leave both empty to just show certs).
+3. Badges fill in as you scroll. When a listing's main photo has no readable barcode, the script automatically checks the listing page for a "Certification Number" field and tries up to 5 more photos. The button shows `PSA ✓matches · checked/total`.
 
 Results are remembered, so revisiting a search doesn't download anything again. **Clear saved results** in the panel resets this.
 

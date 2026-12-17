@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         eBay PSA Cert Finder
 // @namespace    https://github.com/jdmoorman/ebay-psa-cert-userscript
-// @version      0.2.1
+// @version      0.2.2
 // @description  Reads PSA cert numbers from listing photos on eBay search results and flags listings whose cert falls in your range.
 // @author       jdmoorman
 // @license      MIT
@@ -717,7 +717,7 @@
   // ---------------------------------------------------------------------------
   // State
   // ---------------------------------------------------------------------------
-  let settings = { min: null, max: null, deep: true };
+  let settings = { min: null, max: null, badgeScale: 1.5, borderPx: 4 };
   let cache = {}; // itemId -> { c: certs[], s: source, i: imgId, t: time, d: deepDone }
   const recsById = new Map(); // itemId -> [rec]
   const elToRec = new WeakMap();
@@ -904,7 +904,7 @@
       rec.view = 'result';
       rec.msg = '';
       render(rec);
-      if (!cached.c.length && !cached.d && settings.deep) enqueueDeep(itemId, imgIds);
+      if (!cached.c.length && !cached.d) enqueueDeep(itemId, imgIds);
       return;
     }
     if (inflight.has(itemId)) {
@@ -939,7 +939,7 @@
           return;
         }
         setResult(itemId, { c: [], s: null, i: null, d: false });
-        if (settings.deep) enqueueDeep(itemId, []);
+        enqueueDeep(itemId, []);
         return;
       }
 
@@ -965,7 +965,7 @@
 
       setResult(itemId, { c: certs, s: source, i: imgIds[0], d: false });
       inflight.delete(itemId);
-      if (!certs.length && settings.deep) enqueueDeep(itemId, tried);
+      if (!certs.length) enqueueDeep(itemId, tried);
     } catch (e) {
       inflight.delete(itemId);
       warn('scan failed', itemId, e);
@@ -979,7 +979,7 @@
     setView(itemId, 'deepQueued');
     deepQueue.push(async () => {
       try {
-        if (status.deepPaused || !settings.deep) { setView(itemId, 'result'); return; }
+        if (status.deepPaused) { setView(itemId, 'result'); return; }
         setView(itemId, 'deep');
         const tried = triedImgIds && triedImgIds.length
           ? triedImgIds
@@ -1015,16 +1015,21 @@
   const CSS = `
   .psa-cf-badge{display:block!important;position:absolute!important;top:6px!important;left:6px!important;right:auto!important;bottom:auto!important;
     width:auto!important;height:auto!important;z-index:5;max-width:calc(100% - 12px);box-sizing:border-box;
-    font:600 12px/1.25 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;padding:4px 7px;border-radius:6px;
+    font:600 calc(12px * var(--psa-cf-scale, 1.5))/1.25 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;
+    padding:calc(4px * var(--psa-cf-scale, 1.5)) calc(7px * var(--psa-cf-scale, 1.5));border-radius:calc(6px * var(--psa-cf-scale, 1.5));
     color:#fff;background:rgba(0,0,0,.55);box-shadow:0 1px 3px rgba(0,0,0,.3);pointer-events:auto;cursor:default;
     white-space:normal;word-break:break-word;letter-spacing:.1px}
   .psa-cf-badge a{color:inherit;text-decoration:underline;text-underline-offset:2px}
   .psa-cf-badge.psa-cf-match{background:#1a7f37}
-  .psa-cf-badge.psa-cf-nomatch{background:#b42318}
+  .psa-cf-badge.psa-cf-nomatch{background:rgba(90,90,90,.7)}
   .psa-cf-badge.psa-cf-norange{background:#0969da}
-  .psa-cf-badge.psa-cf-none{background:#b42318}
+  .psa-cf-badge.psa-cf-none{background:rgba(90,90,90,.7)}
   .psa-cf-badge.psa-cf-error{background:#9a6700}
   .psa-cf-badge.psa-cf-tap{cursor:pointer}
+  .psa-cf-card-match{outline:var(--psa-cf-border, 4px) solid #1a7f37!important;outline-offset:calc(-1 * var(--psa-cf-border, 4px));border-radius:10px}
+  .psa-cf-card-nomatch{opacity:.28;filter:grayscale(65%);transition:opacity .15s ease,filter .15s ease}
+  .psa-cf-card-nomatch:hover{opacity:.75;filter:grayscale(15%)}
+  .psa-cf-card-norange{outline:var(--psa-cf-border, 4px) solid #0969da!important;outline-offset:calc(-1 * var(--psa-cf-border, 4px));border-radius:10px}
   #psa-cf-fab{position:fixed;right:12px;bottom:12px;z-index:2147483646;border:0;border-radius:20px;padding:9px 14px;
     font:700 14px/1 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;color:#fff;background:#1f2328;
     box-shadow:0 2px 8px rgba(0,0,0,.35);cursor:pointer}
@@ -1037,8 +1042,9 @@
   #psa-cf-panel .psa-cf-row{display:flex;gap:8px}
   #psa-cf-panel .psa-cf-row > div{flex:1}
   #psa-cf-panel input[type=text]{width:100%;box-sizing:border-box;font-size:16px;padding:6px 8px;border:1px solid #d0d7de;border-radius:6px}
-  #psa-cf-panel .psa-cf-check{display:flex;gap:8px;align-items:flex-start;font-weight:400;margin-top:12px}
-  #psa-cf-panel .psa-cf-hint{color:#59636e;font-size:12px;margin-top:4px}
+  #psa-cf-panel input[type=range]{width:100%;margin:4px 0 0;cursor:pointer}
+  #psa-cf-panel .psa-cf-scale-head{display:flex;justify-content:space-between;align-items:baseline}
+  #psa-cf-panel .psa-cf-scale-val{font-size:13px;color:#59636e;font-weight:400}
   #psa-cf-panel .psa-cf-warn{color:#9a6700;font-size:12px;margin-top:4px}
   #psa-cf-panel .psa-cf-stats{margin-top:12px;font-size:13px}
   #psa-cf-panel .psa-cf-notice{margin-top:8px;font-size:13px;color:#9a6700}
@@ -1123,8 +1129,8 @@
           const flags = entry.c.map(inRange);
           const anyMatch = flags.some((f) => f === true);
           cls = flags[0] === null ? 'psa-cf-norange' : anyMatch ? 'psa-cf-match' : 'psa-cf-nomatch';
-          const prefix = flags[0] === null ? 'Cert' : anyMatch ? '✓ In range' : '✗ Out of range';
-          nodes.push(`${prefix}: `);
+          const prefix = flags[0] === null ? 'Cert: ' : anyMatch ? '✓ ' : '✗ Out of range: ';
+          nodes.push(prefix);
           entry.c.forEach((c, idx) => {
             if (idx > 0) nodes.push(', ');
             const safeCert = String(c).replace(/[^\d]/g, '');
@@ -1150,6 +1156,7 @@
     b.replaceChildren(...nodes.map((n) => (typeof n === 'string' ? document.createTextNode(n) : n)));
     rec.el.classList.toggle('psa-cf-card-match', b.classList.contains('psa-cf-match'));
     rec.el.classList.toggle('psa-cf-card-nomatch', b.classList.contains('psa-cf-nomatch') || b.classList.contains('psa-cf-none'));
+    rec.el.classList.toggle('psa-cf-card-norange', b.classList.contains('psa-cf-norange'));
   }
 
   const renderAll = () => recsById.forEach((recs) => recs.forEach(render));
@@ -1166,12 +1173,29 @@
     return d ? Number(d) : null;
   }
 
+  function applyAppearance() {
+    const n = Number(settings.badgeScale);
+    const scale = Number.isFinite(n) ? Math.min(2.5, Math.max(0.75, n)) : 1.5;
+    settings.badgeScale = scale;
+    document.documentElement.style.setProperty('--psa-cf-scale', String(scale));
+    if (ui && ui.scaleVal) ui.scaleVal.textContent = `${scale.toFixed(2).replace(/\.?0+$/, '')}×`;
+
+    const b = Number(settings.borderPx);
+    const borderPx = Number.isFinite(b) ? Math.min(10, Math.max(0, Math.round(b))) : 4;
+    settings.borderPx = borderPx;
+    document.documentElement.style.setProperty('--psa-cf-border', `${borderPx}px`);
+    if (ui && ui.borderVal) ui.borderVal.textContent = borderPx === 0 ? '0px (off)' : `${borderPx}px`;
+  }
+
   function buildPanel() {
     fab = el('button', { id: 'psa-cf-fab', type: 'button' }, 'PSA');
     const minInput = el('input', { id: 'psa-cf-min', type: 'text', inputmode: 'numeric', placeholder: 'no minimum', autocomplete: 'off' });
     const maxInput = el('input', { id: 'psa-cf-max', type: 'text', inputmode: 'numeric', placeholder: 'no maximum', autocomplete: 'off' });
     const rangeWarn = el('div', { className: 'psa-cf-warn', hidden: true });
-    const deepInput = el('input', { id: 'psa-cf-deep', type: 'checkbox' });
+    const scaleVal = el('span', { className: 'psa-cf-scale-val' });
+    const scaleInput = el('input', { id: 'psa-cf-scale', type: 'range', min: '0.75', max: '2.5', step: '0.05' });
+    const borderVal = el('span', { className: 'psa-cf-scale-val' });
+    const borderInput = el('input', { id: 'psa-cf-border', type: 'range', min: '0', max: '10', step: '1' });
     const statsEl = el('div', { className: 'psa-cf-stats' });
     const noticeEl = el('div', { className: 'psa-cf-notice' });
     const clearBtn = el('button', { type: 'button', id: 'psa-cf-clear' }, 'Clear saved results');
@@ -1187,19 +1211,23 @@
         el('div', null, el('label', { htmlFor: 'psa-cf-min' }, 'Cert from'), minInput),
         el('div', null, el('label', { htmlFor: 'psa-cf-max' }, 'Cert to'), maxInput),
       ),
-      el('div', { className: 'psa-cf-hint' }, 'Only "to" = below that number. Only "from" = above it. Both = between (inclusive). Neither = just show certs.'),
       rangeWarn,
-      el('label', { className: 'psa-cf-check' }, deepInput, el('span', null, 'If the main photo has no readable cert, check the listing page and its other photos (slower).')),
+      el('label', { htmlFor: 'psa-cf-scale', className: 'psa-cf-scale-head' }, el('span', null, 'Badge size'), scaleVal),
+      scaleInput,
+      el('label', { htmlFor: 'psa-cf-border', className: 'psa-cf-scale-head' }, el('span', null, 'Border size'), borderVal),
+      borderInput,
       statsEl,
       noticeEl,
       el('div', { className: 'psa-cf-buttons' }, clearBtn, closeBtn),
     );
     document.body.append(panel, fab);
-    ui = { minInput, maxInput, rangeWarn, deepInput, statsEl, noticeEl };
+    ui = { minInput, maxInput, rangeWarn, scaleInput, scaleVal, borderInput, borderVal, statsEl, noticeEl };
 
     minInput.value = settings.min ?? '';
     maxInput.value = settings.max ?? '';
-    deepInput.checked = settings.deep;
+    applyAppearance();
+    scaleInput.value = String(settings.badgeScale);
+    borderInput.value = String(settings.borderPx);
 
     fab.addEventListener('click', () => { panel.hidden = !panel.hidden; updatePanel(); });
     closeBtn.addEventListener('click', () => { panel.hidden = true; });
@@ -1214,17 +1242,16 @@
     minInput.addEventListener('input', onRange);
     maxInput.addEventListener('input', onRange);
 
-    deepInput.addEventListener('change', (e) => {
-      settings.deep = e.target.checked;
+    scaleInput.addEventListener('input', () => {
+      settings.badgeScale = Number(scaleInput.value);
+      applyAppearance();
       store.set('settings', settings);
-      if (settings.deep) {
-        status.deepPaused = false;
-        Object.keys(cache).forEach((id) => {
-          if (recsById.has(id) && !cache[id].c.length && !cache[id].d) enqueueDeep(id);
-        });
-      }
-      renderAll();
-      updatePanel();
+    });
+
+    borderInput.addEventListener('input', () => {
+      settings.borderPx = Number(borderInput.value);
+      applyAppearance();
+      store.set('settings', settings);
     });
 
     clearBtn.addEventListener('click', async () => {
@@ -1250,7 +1277,7 @@
       const e = cache[id];
       if (inflight.has(id)) return;
       if (liveRec.view === 'error') done++;
-      else if (e && (e.c.length || e.d || !settings.deep || status.deepPaused)) done++;
+      else if (e && (e.c.length || e.d || status.deepPaused)) done++;
       if (e && e.c.length) {
         withCert++;
         if (e.c.some((c) => inRange(c) === true)) matches++;
