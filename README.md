@@ -9,8 +9,8 @@ Most sellers never type the cert number into the listing, but it is printed as a
 | **✓ In range: 172444951** (green) | Cert is inside your range |
 | **✗ Out of range: 105298234** (red) | Cert found, but outside your range |
 | **Cert: 144635724** (blue) | Cert found, no range set |
-| **No cert in photo · tap to check listing** (grey) | The main photo's barcode couldn't be read; tap to check the listing page |
-| **No cert found** (grey) | Not in the photos or the listing details either |
+| **No cert in photo · tap to check listing** (red) | The main photo's barcode couldn't be read; tap to check the listing page |
+| **No cert found** (red) | Not in the photos or the listing details either |
 
 Tap the number on a badge to verify it on psacard.com.
 

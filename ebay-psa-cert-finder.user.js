@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         eBay PSA Cert Finder
 // @namespace    https://github.com/jdmoorman/ebay-psa-cert-userscript
-// @version      0.2.0
+// @version      0.2.1
 // @description  Reads PSA cert numbers from listing photos on eBay search results and flags listings whose cert falls in your range.
 // @author       jdmoorman
 // @license      MIT
@@ -1022,7 +1022,7 @@
   .psa-cf-badge.psa-cf-match{background:#1a7f37}
   .psa-cf-badge.psa-cf-nomatch{background:#b42318}
   .psa-cf-badge.psa-cf-norange{background:#0969da}
-  .psa-cf-badge.psa-cf-none{background:rgba(90,90,90,.85)}
+  .psa-cf-badge.psa-cf-none{background:#b42318}
   .psa-cf-badge.psa-cf-error{background:#9a6700}
   .psa-cf-badge.psa-cf-tap{cursor:pointer}
   #psa-cf-fab{position:fixed;right:12px;bottom:12px;z-index:2147483646;border:0;border-radius:20px;padding:9px 14px;
@@ -1149,7 +1149,7 @@
     b.title = title;
     b.replaceChildren(...nodes.map((n) => (typeof n === 'string' ? document.createTextNode(n) : n)));
     rec.el.classList.toggle('psa-cf-card-match', b.classList.contains('psa-cf-match'));
-    rec.el.classList.toggle('psa-cf-card-nomatch', b.classList.contains('psa-cf-nomatch'));
+    rec.el.classList.toggle('psa-cf-card-nomatch', b.classList.contains('psa-cf-nomatch') || b.classList.contains('psa-cf-none'));
   }
 
   const renderAll = () => recsById.forEach((recs) => recs.forEach(render));
