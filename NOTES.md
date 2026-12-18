@@ -2,11 +2,7 @@
 
 ## Separate Userscript: eBay Viewed Listing Tracker
 
-- **Goal:** Make it immediately obvious on eBay search/browse results when a listing has already been viewed, even across different searches or sessions, so you don't waste time opening the same listing twice.
-- **Core behavior:**
-  - Record listing IDs (`/itm/<id>`) when clicked from search results or opened on `/itm/*` pages (persist via `GM.getValue`/`GM.setValue` with LRU cap, similar to the cert cache).
-  - Visually mark previously viewed listing cards on `/sch/*` and `/b/*` (e.g. dimmed card, "Viewed" badge/tag, or subtle border/overlay).
-  - Optional: button/shortcut to unmark a listing or clear viewed history.
+- [x] Added directly into `ebay-psa-cert-finder.user.js` (`v0.3.0`) as the **Hide viewed** toggle (tracks clicks on `/itm/` links plus direct `/itm/*` visits, syncs across tabs, and persists up to 10,000 viewed listing IDs).
 
 ## PSA Cert Finder UI Enhancements
 

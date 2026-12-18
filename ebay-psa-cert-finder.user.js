@@ -1,12 +1,13 @@
 // ==UserScript==
 // @name         eBay PSA Cert Finder
 // @namespace    https://github.com/jdmoorman/ebay-psa-cert-userscript
-// @version      0.2.8
+// @version      0.3.0
 // @description  Reads PSA cert numbers from listing photos on eBay search results and flags listings whose cert falls in your range.
 // @author       jdmoorman
 // @license      MIT
 // @match        https://www.ebay.com/sch/*
 // @match        https://www.ebay.com/b/*
+// @match        https://www.ebay.com/itm/*
 // @require      https://cdn.jsdelivr.net/npm/zxing-wasm@3.1.8/dist/iife/reader/index.js
 // @grant        GM.xmlHttpRequest
 // @grant        GM_xmlhttpRequest
@@ -36,6 +37,7 @@
   const WASM_SHA256 = '8451d7fe72f3d8e9ced56c7b6805e8bab88a0c218bfcd25c47c0a999e8188f3d';
   const STORE_PREFIX = 'psaCertFinder.';
   const CACHE_MAX = 4000; // listings remembered
+  const VIEWED_MAX = 10000; // viewed listings remembered
   const NEG_TTL_MS = 7 * 24 * 3600 * 1000; // re-check "no cert found" listings after a week
   const MOBILE = typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches;
   const SCAN_CONCURRENCY = MOBILE ? 2 : 3; // parallel photo downloads/decodes
@@ -717,8 +719,9 @@
   // ---------------------------------------------------------------------------
   // State
   // ---------------------------------------------------------------------------
-  let settings = { min: null, max: null, badgeScale: 1.5, borderPx: 4, englishOnly: false };
+  let settings = { min: null, max: null, badgeScale: 1.5, borderPx: 4, englishOnly: false, dimViewed: false };
   let cache = {}; // itemId -> { c: certs[], s: source, i: imgId, t: time, d: deepDone }
+  let viewed = {}; // itemId -> timestamp
   const recsById = new Map(); // itemId -> [rec]
   const elToRec = new WeakMap();
   const inflight = new Map(); // itemId -> 'scan' | 'deep'
@@ -736,6 +739,32 @@
         .forEach((k) => delete cache[k]);
     }
     store.set('cache', cache);
+  }
+
+  function loadCleanViewed(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+    const out = {};
+    for (const [k, v] of Object.entries(raw)) {
+      if (typeof v === 'number' && Number.isFinite(v)) out[k] = v;
+    }
+    return out;
+  }
+
+  async function markViewed(itemId) {
+    if (!itemId) return;
+    const now = Date.now();
+    viewed[itemId] = now;
+    (recsById.get(itemId) || []).forEach(render);
+    const latest = loadCleanViewed(await store.get('viewed', {}));
+    Object.assign(viewed, latest, { [itemId]: now });
+    const keys = Object.keys(viewed);
+    if (keys.length > VIEWED_MAX) {
+      keys
+        .sort((a, b) => (viewed[a] || 0) - (viewed[b] || 0))
+        .slice(0, keys.length - VIEWED_MAX)
+        .forEach((k) => delete viewed[k]);
+    }
+    await store.set('viewed', viewed);
   }
 
   function saveCacheSoon() {
@@ -926,6 +955,12 @@
     if (lang) {
       rec.view = 'nonEnglish';
       rec.msg = lang;
+      render(rec);
+      return;
+    }
+    if (settings.dimViewed && viewed[itemId]) {
+      rec.view = 'viewed';
+      rec.msg = '';
       render(rec);
       return;
     }
@@ -1133,11 +1168,28 @@
     let cls = '';
     let title = '';
     const nodes = [];
+    const appendCertLinks = (certs) => {
+      certs.forEach((c, idx) => {
+        if (idx > 0) nodes.push(', ');
+        const safeCert = String(c).replace(/[^\d]/g, '');
+        nodes.push(el('a', {
+          href: `https://www.psacard.com/cert/${safeCert}`,
+          target: '_blank',
+          rel: 'noopener noreferrer',
+        }, safeCert));
+      });
+    };
     const lang = settings.englishOnly ? nonEnglishLang(rec.title) : null;
     if (lang) {
       cls = 'psa-cf-none';
       nodes.push(lang);
+      if (entry && entry.c.length) { nodes.push(': '); appendCertLinks(entry.c); }
       title = `Filtered out: listing title indicates ${lang}.`;
+    } else if (settings.dimViewed && viewed[rec.itemId]) {
+      cls = 'psa-cf-none';
+      nodes.push('Viewed');
+      if (entry && entry.c.length) { nodes.push(': '); appendCertLinks(entry.c); }
+      title = 'Already viewed.';
     } else switch (rec.view) {
       case 'idle':
       case 'queued':
@@ -1174,15 +1226,7 @@
           cls = flags[0] === null ? 'psa-cf-norange' : anyMatch ? 'psa-cf-match' : 'psa-cf-nomatch';
           const prefix = flags[0] === null ? 'Cert: ' : anyMatch ? '✓ ' : '✗ Out of range: ';
           nodes.push(prefix);
-          entry.c.forEach((c, idx) => {
-            if (idx > 0) nodes.push(', ');
-            const safeCert = String(c).replace(/[^\d]/g, '');
-            nodes.push(el('a', {
-              href: `https://www.psacard.com/cert/${safeCert}`,
-              target: '_blank',
-              rel: 'noopener noreferrer',
-            }, safeCert));
-          });
+          appendCertLinks(entry.c);
           title = `Found via ${entry.s || 'scan'}. Tap the number to verify on psacard.com.`;
         } else if (entry.d) {
           cls = 'psa-cf-none';
@@ -1242,6 +1286,7 @@
     const borderVal = el('span', { className: 'psa-cf-scale-val' });
     const borderInput = el('input', { id: 'psa-cf-border', type: 'range', min: '0', max: '10', step: '1' });
     const englishOnlyInput = el('input', { id: 'psa-cf-enonly', type: 'checkbox' });
+    const dimViewedInput = el('input', { id: 'psa-cf-dimviewed', type: 'checkbox' });
     const noticeEl = el('div', { className: 'psa-cf-notice' });
     const closeBtn = el('button', { type: 'button', id: 'psa-cf-close' }, 'Close');
 
@@ -1261,11 +1306,12 @@
       el('label', { htmlFor: 'psa-cf-border', className: 'psa-cf-scale-head' }, el('span', null, 'Border size'), borderVal),
       borderInput,
       el('label', { className: 'psa-cf-check' }, englishOnlyInput, el('span', null, 'English Only')),
+      el('label', { className: 'psa-cf-check' }, dimViewedInput, el('span', null, 'Hide viewed')),
       noticeEl,
       el('div', { className: 'psa-cf-buttons' }, closeBtn),
     );
     document.body.append(panel, fab);
-    ui = { minInput, maxInput, rangeWarn, scaleInput, scaleVal, borderInput, borderVal, englishOnlyInput, noticeEl };
+    ui = { minInput, maxInput, rangeWarn, scaleInput, scaleVal, borderInput, borderVal, englishOnlyInput, dimViewedInput, noticeEl };
 
     minInput.value = settings.min ?? '';
     maxInput.value = settings.max ?? '';
@@ -1273,6 +1319,7 @@
     scaleInput.value = String(settings.badgeScale);
     borderInput.value = String(settings.borderPx);
     englishOnlyInput.checked = !!settings.englishOnly;
+    dimViewedInput.checked = !!settings.dimViewed;
 
     fab.addEventListener('click', () => { panel.hidden = !panel.hidden; updatePanel(); });
     closeBtn.addEventListener('click', () => { panel.hidden = true; });
@@ -1305,6 +1352,21 @@
       if (!settings.englishOnly) {
         recsById.forEach((recs) => recs.forEach((rec) => {
           if (rec.view === 'nonEnglish') {
+            rec.view = 'idle';
+            io.observe(rec.el);
+          }
+        }));
+        scanVisibleIdle();
+      }
+      renderAll();
+    });
+
+    dimViewedInput.addEventListener('change', (e) => {
+      settings.dimViewed = e.target.checked;
+      store.set('settings', settings);
+      if (!settings.dimViewed) {
+        recsById.forEach((recs) => recs.forEach((rec) => {
+          if (rec.view === 'viewed') {
             rec.view = 'idle';
             io.observe(rec.el);
           }
@@ -1407,7 +1469,33 @@
     }, { passive: true });
   }
 
+  function setupViewedTracking() {
+    const onNav = (e) => {
+      if (e.type === 'auxclick' && e.button !== 1) return;
+      const a = e.target && e.target.closest && e.target.closest('a[href*="/itm/"]');
+      if (!a || a.closest('.psa-cf-badge, #psa-cf-panel')) return;
+      const id = itemIdOf(a);
+      if (id) markViewed(id);
+    };
+    document.addEventListener('click', onNav, true);
+    document.addEventListener('auxclick', onNav, true);
+    const syncViewed = async () => {
+      const latest = loadCleanViewed(await store.get('viewed', {}));
+      Object.assign(viewed, latest);
+      if (settings.dimViewed) renderAll();
+    };
+    window.addEventListener('focus', syncViewed);
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') syncViewed();
+    });
+  }
+
   async function main() {
+    if (/^\/itm\//.test(location.pathname)) {
+      const m = location.pathname.match(ITEM_RE);
+      if (m) await markViewed(m[1]);
+      return;
+    }
     const savedSettings = await store.get('settings', {});
     if (savedSettings && typeof savedSettings === 'object') {
       settings = { ...settings, ...savedSettings };
@@ -1416,9 +1504,11 @@
       }
     }
     cache = loadCleanCache(await store.get('cache', {}));
+    viewed = loadCleanViewed(await store.get('viewed', {}));
     injectCss();
     buildPanel();
     setupTouchReveal();
+    setupViewedTracking();
     findCards();
 
     // Non-starving throttle: continuous DOM churn during scrolling won't delay card detection forever.
