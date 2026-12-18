@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         eBay PSA Cert Finder
 // @namespace    https://github.com/jdmoorman/ebay-psa-cert-userscript
-// @version      0.2.7
+// @version      0.2.8
 // @description  Reads PSA cert numbers from listing photos on eBay search results and flags listings whose cert falls in your range.
 // @author       jdmoorman
 // @license      MIT
@@ -717,7 +717,7 @@
   // ---------------------------------------------------------------------------
   // State
   // ---------------------------------------------------------------------------
-  let settings = { min: null, max: null, badgeScale: 1.5, borderPx: 4, hideJapanese: false };
+  let settings = { min: null, max: null, badgeScale: 1.5, borderPx: 4, englishOnly: false };
   let cache = {}; // itemId -> { c: certs[], s: source, i: imgId, t: time, d: deepDone }
   const recsById = new Map(); // itemId -> [rec]
   const elToRec = new WeakMap();
@@ -896,10 +896,15 @@
   }
 
   const PSA_RE = /\bPSA\b/i;
-  const JAPANESE_RE = /\b(?:japanese|jpn|jp)\b/i;
+  const NON_ENGLISH_RE = /\b(chinese|dutch|french|german|indonesian|italian|japanese|jpn|jp|korean|polish|portuguese|russian|spanish|thai)\b/i;
   const OTHER_GRADER_RE = /\b(CGC|BGS|BECKETT|SGC|CSG|ARS|HGA|PCG|TAG(?=\s+(?:10|9(?:\.5)?|8(?:\.5)?|7|6|GEM|MINT|PRISTINE|GRADED)\b)|ACE(?=\s+(?:10|9|8|7|GEM|MINT|GRADED)\b))\b/i;
 
-  const isJapanese = (title) => JAPANESE_RE.test(title || '');
+  function nonEnglishLang(title) {
+    const m = (title || '').match(NON_ENGLISH_RE);
+    if (!m) return null;
+    const w = m[1].toLowerCase();
+    return w === 'jp' || w === 'jpn' ? 'Japanese' : w[0].toUpperCase() + w.slice(1);
+  }
 
   function nonPsaGrader(title) {
     if (!title || PSA_RE.test(title)) return null;
@@ -917,9 +922,10 @@
       updatePanel();
       return;
     }
-    if (settings.hideJapanese && isJapanese(rec.title)) {
-      rec.view = 'japanese';
-      rec.msg = '';
+    const lang = settings.englishOnly ? nonEnglishLang(rec.title) : null;
+    if (lang) {
+      rec.view = 'nonEnglish';
+      rec.msg = lang;
       render(rec);
       return;
     }
@@ -1127,10 +1133,11 @@
     let cls = '';
     let title = '';
     const nodes = [];
-    if (settings.hideJapanese && isJapanese(rec.title)) {
+    const lang = settings.englishOnly ? nonEnglishLang(rec.title) : null;
+    if (lang) {
       cls = 'psa-cf-none';
-      nodes.push('Japanese');
-      title = 'Filtered out: listing title contains "Japanese".';
+      nodes.push(lang);
+      title = `Filtered out: listing title indicates ${lang}.`;
     } else switch (rec.view) {
       case 'idle':
       case 'queued':
@@ -1234,7 +1241,7 @@
     const scaleInput = el('input', { id: 'psa-cf-scale', type: 'range', min: '0.75', max: '2.5', step: '0.05' });
     const borderVal = el('span', { className: 'psa-cf-scale-val' });
     const borderInput = el('input', { id: 'psa-cf-border', type: 'range', min: '0', max: '10', step: '1' });
-    const hideJpInput = el('input', { id: 'psa-cf-nojp', type: 'checkbox' });
+    const englishOnlyInput = el('input', { id: 'psa-cf-enonly', type: 'checkbox' });
     const noticeEl = el('div', { className: 'psa-cf-notice' });
     const closeBtn = el('button', { type: 'button', id: 'psa-cf-close' }, 'Close');
 
@@ -1253,19 +1260,19 @@
       scaleInput,
       el('label', { htmlFor: 'psa-cf-border', className: 'psa-cf-scale-head' }, el('span', null, 'Border size'), borderVal),
       borderInput,
-      el('label', { className: 'psa-cf-check' }, hideJpInput, el('span', null, 'Filter out Japanese cards')),
+      el('label', { className: 'psa-cf-check' }, englishOnlyInput, el('span', null, 'English Only')),
       noticeEl,
       el('div', { className: 'psa-cf-buttons' }, closeBtn),
     );
     document.body.append(panel, fab);
-    ui = { minInput, maxInput, rangeWarn, scaleInput, scaleVal, borderInput, borderVal, hideJpInput, noticeEl };
+    ui = { minInput, maxInput, rangeWarn, scaleInput, scaleVal, borderInput, borderVal, englishOnlyInput, noticeEl };
 
     minInput.value = settings.min ?? '';
     maxInput.value = settings.max ?? '';
     applyAppearance();
     scaleInput.value = String(settings.badgeScale);
     borderInput.value = String(settings.borderPx);
-    hideJpInput.checked = !!settings.hideJapanese;
+    englishOnlyInput.checked = !!settings.englishOnly;
 
     fab.addEventListener('click', () => { panel.hidden = !panel.hidden; updatePanel(); });
     closeBtn.addEventListener('click', () => { panel.hidden = true; });
@@ -1292,12 +1299,12 @@
       store.set('settings', settings);
     });
 
-    hideJpInput.addEventListener('change', (e) => {
-      settings.hideJapanese = e.target.checked;
+    englishOnlyInput.addEventListener('change', (e) => {
+      settings.englishOnly = e.target.checked;
       store.set('settings', settings);
-      if (!settings.hideJapanese) {
+      if (!settings.englishOnly) {
         recsById.forEach((recs) => recs.forEach((rec) => {
-          if (rec.view === 'japanese') {
+          if (rec.view === 'nonEnglish') {
             rec.view = 'idle';
             io.observe(rec.el);
           }
@@ -1402,7 +1409,12 @@
 
   async function main() {
     const savedSettings = await store.get('settings', {});
-    if (savedSettings && typeof savedSettings === 'object') settings = { ...settings, ...savedSettings };
+    if (savedSettings && typeof savedSettings === 'object') {
+      settings = { ...settings, ...savedSettings };
+      if (savedSettings.englishOnly == null && savedSettings.hideJapanese != null) {
+        settings.englishOnly = !!savedSettings.hideJapanese;
+      }
+    }
     cache = loadCleanCache(await store.get('cache', {}));
     injectCss();
     buildPanel();
