@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         eBay PSA Cert Finder
 // @namespace    https://github.com/jdmoorman/ebay-psa-cert-userscript
-// @version      0.2.6
+// @version      0.2.7
 // @description  Reads PSA cert numbers from listing photos on eBay search results and flags listings whose cert falls in your range.
 // @author       jdmoorman
 // @license      MIT
@@ -717,7 +717,7 @@
   // ---------------------------------------------------------------------------
   // State
   // ---------------------------------------------------------------------------
-  let settings = { min: null, max: null, badgeScale: 1.5, borderPx: 4 };
+  let settings = { min: null, max: null, badgeScale: 1.5, borderPx: 4, hideJapanese: false };
   let cache = {}; // itemId -> { c: certs[], s: source, i: imgId, t: time, d: deepDone }
   const recsById = new Map(); // itemId -> [rec]
   const elToRec = new WeakMap();
@@ -896,7 +896,10 @@
   }
 
   const PSA_RE = /\bPSA\b/i;
+  const JAPANESE_RE = /\b(?:japanese|jpn|jp)\b/i;
   const OTHER_GRADER_RE = /\b(CGC|BGS|BECKETT|SGC|CSG|ARS|HGA|PCG|TAG(?=\s+(?:10|9(?:\.5)?|8(?:\.5)?|7|6|GEM|MINT|PRISTINE|GRADED)\b)|ACE(?=\s+(?:10|9|8|7|GEM|MINT|GRADED)\b))\b/i;
+
+  const isJapanese = (title) => JAPANESE_RE.test(title || '');
 
   function nonPsaGrader(title) {
     if (!title || PSA_RE.test(title)) return null;
@@ -912,6 +915,12 @@
       rec.msg = other;
       render(rec);
       updatePanel();
+      return;
+    }
+    if (settings.hideJapanese && isJapanese(rec.title)) {
+      rec.view = 'japanese';
+      rec.msg = '';
+      render(rec);
       return;
     }
     const imgIds = cardImageIds(rec.el);
@@ -1063,6 +1072,7 @@
   #psa-cf-panel input[type=range]{width:100%;margin:4px 0 0;cursor:pointer}
   #psa-cf-panel .psa-cf-scale-head{display:flex;justify-content:space-between;align-items:baseline}
   #psa-cf-panel .psa-cf-scale-val{font-size:13px;color:#59636e;font-weight:400}
+  #psa-cf-panel .psa-cf-check{display:flex;gap:8px;align-items:center;font-weight:600;margin-top:10px;cursor:pointer}
   #psa-cf-panel .psa-cf-warn{color:#9a6700;font-size:12px;margin-top:4px}
   #psa-cf-panel .psa-cf-notice{margin-top:8px;font-size:13px;color:#9a6700}
   #psa-cf-panel .psa-cf-buttons{display:flex;gap:8px;margin-top:12px}
@@ -1117,7 +1127,11 @@
     let cls = '';
     let title = '';
     const nodes = [];
-    switch (rec.view) {
+    if (settings.hideJapanese && isJapanese(rec.title)) {
+      cls = 'psa-cf-none';
+      nodes.push('Japanese');
+      title = 'Filtered out: listing title contains "Japanese".';
+    } else switch (rec.view) {
       case 'idle':
       case 'queued':
       case 'waitingImg':
@@ -1220,6 +1234,7 @@
     const scaleInput = el('input', { id: 'psa-cf-scale', type: 'range', min: '0.75', max: '2.5', step: '0.05' });
     const borderVal = el('span', { className: 'psa-cf-scale-val' });
     const borderInput = el('input', { id: 'psa-cf-border', type: 'range', min: '0', max: '10', step: '1' });
+    const hideJpInput = el('input', { id: 'psa-cf-nojp', type: 'checkbox' });
     const noticeEl = el('div', { className: 'psa-cf-notice' });
     const closeBtn = el('button', { type: 'button', id: 'psa-cf-close' }, 'Close');
 
@@ -1238,17 +1253,19 @@
       scaleInput,
       el('label', { htmlFor: 'psa-cf-border', className: 'psa-cf-scale-head' }, el('span', null, 'Border size'), borderVal),
       borderInput,
+      el('label', { className: 'psa-cf-check' }, hideJpInput, el('span', null, 'Filter out Japanese cards')),
       noticeEl,
       el('div', { className: 'psa-cf-buttons' }, closeBtn),
     );
     document.body.append(panel, fab);
-    ui = { minInput, maxInput, rangeWarn, scaleInput, scaleVal, borderInput, borderVal, noticeEl };
+    ui = { minInput, maxInput, rangeWarn, scaleInput, scaleVal, borderInput, borderVal, hideJpInput, noticeEl };
 
     minInput.value = settings.min ?? '';
     maxInput.value = settings.max ?? '';
     applyAppearance();
     scaleInput.value = String(settings.badgeScale);
     borderInput.value = String(settings.borderPx);
+    hideJpInput.checked = !!settings.hideJapanese;
 
     fab.addEventListener('click', () => { panel.hidden = !panel.hidden; updatePanel(); });
     closeBtn.addEventListener('click', () => { panel.hidden = true; });
@@ -1273,6 +1290,21 @@
       settings.borderPx = Number(borderInput.value);
       applyAppearance();
       store.set('settings', settings);
+    });
+
+    hideJpInput.addEventListener('change', (e) => {
+      settings.hideJapanese = e.target.checked;
+      store.set('settings', settings);
+      if (!settings.hideJapanese) {
+        recsById.forEach((recs) => recs.forEach((rec) => {
+          if (rec.view === 'japanese') {
+            rec.view = 'idle';
+            io.observe(rec.el);
+          }
+        }));
+        scanVisibleIdle();
+      }
+      renderAll();
     });
   }
 
