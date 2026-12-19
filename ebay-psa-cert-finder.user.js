@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         eBay PSA Cert Finder
 // @namespace    https://github.com/jdmoorman/ebay-psa-cert-userscript
-// @version      0.4.1
+// @version      0.5.0
 // @description  Reads PSA cert numbers from listing photos on eBay search results and flags listings whose cert falls in your range.
 // @author       jdmoorman
 // @license      MIT
@@ -96,6 +96,7 @@
   ];
   const GRADER_MAP = Object.fromEntries(GRADERS.map((g) => [g.id, g]));
   const DEFAULT_GRADERS = Object.fromEntries(GRADERS.map((g) => [g.id, g.defaultOn]));
+  const ALL_GRADERS = Object.fromEntries(GRADERS.map((g) => [g.id, true]));
 
   // ---------------------------------------------------------------------------
   // Cert number parsing
@@ -719,7 +720,7 @@
    * Try progressively more expensive crops/scales until a cert barcode/QR is read.
    * Runs enabled grader pipelines, prioritizing `hintGrader` when known from the title.
    */
-  async function scanPhoto(imgId, hintGrader = null) {
+  async function scanPhoto(imgId, hintGrader = null, allowed = settings.graders) {
     const dec = await getDecoder();
     const photo = await loadPhoto(imgId);
     activeScans++;
@@ -727,9 +728,9 @@
       const W = photo.w;
       const H = photo.h;
       const order = [];
-      if (hintGrader && settings.graders[hintGrader]) order.push(hintGrader);
+      if (hintGrader && allowed[hintGrader]) order.push(hintGrader);
       for (const g of GRADERS) {
-        if (settings.graders[g.id] && !order.includes(g.id)) order.push(g.id);
+        if (allowed[g.id] && !order.includes(g.id)) order.push(g.id);
       }
       for (const g of order) {
         const certs = g === 'TAG'
@@ -772,21 +773,28 @@
     return parts.join(' ');
   }
 
-  function certsFromItemDoc(doc, html) {
-    const found = certsFromLabelledText(extractVisibleText(doc), settings.graders);
+  function certsFromItemDoc(doc, html = null, allowed = settings.graders) {
+    const found = certsFromLabelledText(extractVisibleText(doc), allowed);
     if (found.c.length) return found;
     // Item specifics are sometimes only present as JSON inside <script>.
-    if (settings.graders.PSA) {
+    const jsonSources = html != null
+      ? [html]
+      : [...doc.querySelectorAll('script')].map((s) => s.textContent || '').filter((t) => t.includes('Certification Number'));
+    if (allowed.PSA) {
       const certs = new Set();
-      for (const m of html.matchAll(/"Certification Number"[[\]{},\s":a-zA-Z_-]{0,120}?"(\d{7,10})"/gi)) {
-        certs.add(m[1]);
+      for (const src of jsonSources) {
+        for (const m of src.matchAll(/"Certification Number"[[\]{},\s":a-zA-Z_-]{0,120}?"(\d{7,10})"/gi)) {
+          certs.add(m[1]);
+        }
       }
       if (certs.size) return { g: 'PSA', c: [...certs] };
     }
-    if (settings.graders.TAG) {
+    if (allowed.TAG) {
       const certs = new Set();
-      for (const m of html.matchAll(/"Certification Number"[[\]{},\s":a-zA-Z_-]{0,120}?"([A-Z]\d{7})"/gi)) {
-        certs.add(m[1].toUpperCase());
+      for (const src of jsonSources) {
+        for (const m of src.matchAll(/"Certification Number"[[\]{},\s":a-zA-Z_-]{0,120}?"([A-Z]\d{7})"/gi)) {
+          certs.add(m[1].toUpperCase());
+        }
       }
       if (certs.size) return { g: 'TAG', c: [...certs] };
     }
@@ -1276,6 +1284,21 @@
   #psa-cf-fab{position:fixed;right:12px;bottom:12px;z-index:2147483646;border:0;border-radius:20px;padding:9px 14px;
     font:700 14px/1 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;color:#fff;background:#1f2328;
     box-shadow:0 2px 8px rgba(0,0,0,.35);cursor:pointer}
+  #psa-cf-item-badge{position:fixed;right:12px;bottom:calc(12px + env(safe-area-inset-bottom, 0px));z-index:2147483646;
+    display:inline-flex;align-items:center;gap:8px;max-width:calc(100vw - 24px);box-sizing:border-box;
+    border-radius:20px;padding:9px 14px;color:#fff;background:#1f2328;box-shadow:0 2px 8px rgba(0,0,0,.35);
+    font:700 14px/1.25 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;letter-spacing:.1px}
+  #psa-cf-item-badge a{color:inherit;text-decoration:underline;text-underline-offset:2px}
+  #psa-cf-item-badge a.psa-cf-item-main{text-decoration:none}
+  #psa-cf-item-badge a.psa-cf-item-main .psa-cf-item-num{text-decoration:underline;text-underline-offset:2px}
+  #psa-cf-item-badge.psa-cf-match{background:#1a7f37}
+  #psa-cf-item-badge.psa-cf-nomatch{background:rgba(70,70,70,.9)}
+  #psa-cf-item-badge.psa-cf-norange{background:#0969da}
+  #psa-cf-item-badge.psa-cf-none{background:rgba(70,70,70,.85)}
+  #psa-cf-item-badge.psa-cf-error{background:#9a6700;cursor:pointer}
+  #psa-cf-item-badge .psa-cf-item-close{border:0;background:transparent;color:inherit;opacity:.75;cursor:pointer;
+    font:700 16px/1 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;padding:0 0 0 2px;margin:0}
+  #psa-cf-item-badge .psa-cf-item-close:hover{opacity:1}
   #psa-cf-panel{position:fixed;right:12px;bottom:58px;z-index:2147483647;width:min(340px,calc(100vw - 24px));box-sizing:border-box;
     background:#fff;color:#1f2328;border-radius:12px;box-shadow:0 6px 24px rgba(0,0,0,.3);padding:14px 16px;
     font:14px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif}
@@ -1702,12 +1725,7 @@
     });
   }
 
-  async function main() {
-    if (/^\/itm\//.test(location.pathname)) {
-      const m = location.pathname.match(ITEM_RE);
-      if (m) await markViewed(m[1]);
-      return;
-    }
+  async function loadSettings() {
     const savedSettings = await store.get('settings', {});
     if (savedSettings && typeof savedSettings === 'object') {
       settings = {
@@ -1719,6 +1737,196 @@
         settings.englishOnly = !!savedSettings.hideJapanese;
       }
     }
+  }
+
+  async function saveItemCacheEntry(itemId, entry) {
+    const latest = loadCleanCache(await store.get('cache', {}));
+    Object.assign(cache, latest, { [itemId]: entry });
+    const keys = Object.keys(cache);
+    if (keys.length > CACHE_MAX) {
+      keys
+        .sort((a, b) => (cache[a].t || 0) - (cache[b].t || 0))
+        .slice(0, keys.length - CACHE_MAX)
+        .forEach((k) => delete cache[k]);
+    }
+    await store.set('cache', cache);
+  }
+
+  async function runItemPage(itemId) {
+    const [, rawCache] = await Promise.all([
+      itemId ? markViewed(itemId) : Promise.resolve(),
+      store.get('cache', {}),
+      loadSettings(),
+    ]);
+    if (!itemId) return;
+    cache = loadCleanCache(rawCache);
+    window.__psaCertFinder = {
+      get cache() { return cache; },
+      settings: () => settings,
+      itemId,
+    };
+
+    const cached = cache[itemId];
+    const titleEl = document.querySelector('h1.x-item-title__mainTitle, .x-item-title, h1');
+    const pageTitle = ((titleEl && titleEl.textContent) || document.title || '').trim();
+    const known = matchedKnownGraders(pageTitle);
+
+    // Stay invisible on unrelated eBay listings (non-cards, unsupported graders) unless already cached or cert is in details.
+    let allowed;
+    let hint = null;
+    if (known.length) {
+      allowed = Object.fromEntries(known.map((id) => [id, true]));
+      hint = known.length === 1 ? known[0] : null;
+    } else {
+      allowed = GRADERS.some((g) => settings.graders[g.id]) ? settings.graders : ALL_GRADERS;
+    }
+
+    let docFound = null;
+    if (!cached && !known.length) {
+      docFound = certsFromItemDoc(document, null, ALL_GRADERS);
+      if (!docFound.c.length) return;
+    }
+
+    injectCss();
+    const badge = el('div', { id: 'psa-cf-item-badge', role: 'status' });
+    const content = el('span', { className: 'psa-cf-item-content' });
+    const closeBtn = el('button', {
+      type: 'button',
+      className: 'psa-cf-item-close',
+      'aria-label': 'Dismiss cert badge',
+      title: 'Dismiss',
+    }, '×');
+    closeBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      badge.remove();
+    });
+    badge.append(content, closeBtn);
+    document.body.appendChild(badge);
+
+    let itemState = 'scanning';
+    const renderItemBadge = (state, entry, errMsg = '') => {
+      itemState = state;
+      let cls = '';
+      let title = '';
+      const nodes = [];
+      if (state === 'scanning') {
+        nodes.push('Reading cert…');
+      } else if (state === 'error') {
+        cls = 'psa-cf-error';
+        nodes.push('Error · tap to retry');
+        title = errMsg;
+      } else if (entry && entry.c.length) {
+        const entryGrader = entry.g || 'PSA';
+        const grader = GRADER_MAP[entryGrader] || GRADER_MAP.PSA;
+        let prefix;
+        if (entryGrader === 'TAG') {
+          const hasRange = settings.min != null || settings.max != null;
+          cls = hasRange ? 'psa-cf-match' : 'psa-cf-norange';
+          prefix = 'TAG: ';
+          title = `Found via ${entry.s || 'scan'}. Click to open the TAG DIG report.`;
+        } else {
+          const flags = entry.c.map(inRange);
+          const anyMatch = flags.some((f) => f === true);
+          cls = flags[0] === null ? 'psa-cf-norange' : anyMatch ? 'psa-cf-match' : 'psa-cf-nomatch';
+          prefix = flags[0] === null || anyMatch ? 'PSA: ' : 'Out of range: ';
+          title = `Found via ${entry.s || 'scan'}. Click to verify on psacard.com.`;
+        }
+        if (entry.c.length === 1) {
+          const safeCert = String(entry.c[0]).replace(/[^A-Za-z0-9]/g, '');
+          nodes.push(el('a', {
+            className: 'psa-cf-item-main',
+            href: grader.certUrl(safeCert),
+            target: '_blank',
+            rel: 'noopener noreferrer',
+          }, prefix, el('span', { className: 'psa-cf-item-num' }, safeCert)));
+        } else {
+          nodes.push(prefix);
+          entry.c.forEach((c, idx) => {
+            if (idx > 0) nodes.push(', ');
+            const safeCert = String(c).replace(/[^A-Za-z0-9]/g, '');
+            nodes.push(el('a', {
+              href: grader.certUrl(safeCert),
+              target: '_blank',
+              rel: 'noopener noreferrer',
+            }, safeCert));
+          });
+        }
+      } else {
+        cls = 'psa-cf-none';
+        nodes.push('No cert found');
+        title = 'No readable barcode/QR in the photos and no cert number in the listing details.';
+      }
+      badge.className = cls;
+      badge.title = title;
+      content.replaceChildren(...nodes.map((n) => (typeof n === 'string' ? document.createTextNode(n) : n)));
+    };
+
+    const runScan = async () => {
+      renderItemBadge('scanning');
+      // 1. Instant local checks (0 network requests): title and already-loaded listing DOM.
+      const fromTitle = certsFromLabelledText(pageTitle, allowed);
+      if (fromTitle.c.length) {
+        const entry = { g: fromTitle.g, c: fromTitle.c, s: 'listing title', i: (cached && cached.i) || null, d: true, t: Date.now() };
+        await saveItemCacheEntry(itemId, entry);
+        renderItemBadge('result', entry);
+        return;
+      }
+      const fromDoc = docFound || certsFromItemDoc(document, null, allowed);
+      docFound = null;
+      if (fromDoc.c.length) {
+        const entry = { g: fromDoc.g, c: fromDoc.c, s: 'listing details', i: (cached && cached.i) || null, d: true, t: Date.now() };
+        await saveItemCacheEntry(itemId, entry);
+        renderItemBadge('result', entry);
+        return;
+      }
+
+      // 2. Scan the listing's own gallery photos.
+      try {
+        let galleryIds = galleryImageIds(document);
+        if (!galleryIds.length) {
+          await sleep(500);
+          galleryIds = galleryImageIds(document);
+        }
+        const canSkipFirst = cached && isFresh(cached) && cached.i && (!known.length || known.every((id) => settings.graders[id]));
+        const toScan = (canSkipFirst ? galleryIds.filter((id) => id !== cached.i) : galleryIds).slice(0, MAX_DEEP_PHOTOS + 1);
+        let found = { g: null, c: [] };
+        let source = null;
+        for (let i = 0; i < toScan.length; i++) {
+          const res = await scanPhoto(toScan[i], hint, allowed);
+          if (res.c.length) {
+            found = res;
+            source = i === 0 && !canSkipFirst ? 'barcode in main photo' : 'another listing photo';
+            break;
+          }
+        }
+        const entry = { g: found.g, c: found.c, s: source, i: galleryIds[0] || (cached && cached.i) || null, d: true, t: Date.now() };
+        await saveItemCacheEntry(itemId, entry);
+        renderItemBadge('result', entry);
+      } catch (e) {
+        warn('item page scan failed', itemId, e);
+        renderItemBadge('error', null, e && e.message ? e.message : 'scan failed');
+      }
+    };
+
+    badge.addEventListener('click', (e) => {
+      if (e.target.closest('a, button')) return;
+      if (itemState === 'error') runScan();
+    });
+
+    if (cached && isFresh(cached) && (cached.c.length > 0 || cached.d)) {
+      renderItemBadge('result', cached);
+      return;
+    }
+    await runScan();
+  }
+
+  async function main() {
+    if (/^\/itm\//.test(location.pathname)) {
+      const m = location.pathname.match(ITEM_RE);
+      await runItemPage(m ? m[1] : null);
+      return;
+    }
+    await loadSettings();
     cache = loadCleanCache(await store.get('cache', {}));
     viewed = loadCleanViewed(await store.get('viewed', {}));
     injectCss();
