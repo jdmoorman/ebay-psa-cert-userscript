@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         eBay PSA Cert Finder
 // @namespace    https://github.com/jdmoorman/ebay-psa-cert-userscript
-// @version      0.7.1
+// @version      0.7.2
 // @description  Reads PSA cert numbers from listing photos on eBay search results and flags listings whose cert falls in your range.
 // @author       jdmoorman
 // @license      MIT
@@ -894,6 +894,13 @@
     return parts.join(' ');
   }
 
+  function isExplicitlyUngraded(doc) {
+    const specNodes = [...doc.querySelectorAll(ITEM_SPECIFICS_SEL)];
+    if (!specNodes.length) return false;
+    const specText = specNodes.map(extractVisibleText).join(' ');
+    return /\bGraded\s*:?\s*No\b/i.test(specText) && !/\bGraded\s*-\s*(?:PSA|TAG)\b/i.test(specText);
+  }
+
   function certsFromItemDoc(doc, html = null, allowed = settings.graders) {
     // 1. Structured Item Specifics only (avoids leaking certs from seller feedback or recommended carousels).
     const specNodes = [...doc.querySelectorAll(ITEM_SPECIFICS_SEL)];
@@ -989,6 +996,7 @@
     const doc = new DOMParser().parseFromString(html, 'text/html');
     const fromText = certsFromItemDoc(doc, html, allowed);
     if (fromText.c.length) return { g: fromText.g, c: fromText.c, s: 'listing details' };
+    if (!hintGrader && isExplicitlyUngraded(doc)) return { g: null, c: [], s: null };
     const tried = new Set(triedImgIds || []);
     const photos = galleryImageIds(doc).filter((id) => !tried.has(id)).slice(0, MAX_DEEP_PHOTOS);
     for (const photoId of photos) {
@@ -1981,16 +1989,18 @@
     let itemState = 'scanning';
     let currentEntry = null;
     let currentErr = '';
-    const renderItemBadge = (state = itemState, entry = currentEntry, errMsg = currentErr) => {
+    let currentProgress = '';
+    const renderItemBadge = (state = itemState, entry = currentEntry, errMsg = currentErr, progress = currentProgress) => {
       itemState = state;
       currentEntry = entry;
       currentErr = errMsg;
+      currentProgress = progress;
       if (!badge.isConnected) mountItemBadge();
       let cls = '';
       let title = '';
       const nodes = [];
       if (state === 'scanning') {
-        nodes.push('Reading cert…');
+        nodes.push(progress ? `Reading cert (${progress})…` : 'Reading cert…');
       } else if (state === 'error') {
         cls = 'psa-cf-error psa-cf-tap';
         nodes.push('Error · tap to retry');
@@ -2024,26 +2034,32 @@
     onRenderAllExtra = () => renderItemBadge();
 
     const runScan = async () => {
-      renderItemBadge('scanning', null, '');
-      // 1. Instant local checks (0 network requests): title and already-loaded listing DOM.
-      const fromTitle = certsFromLabelledText(pageTitle, allowed);
-      if (fromTitle.c.length) {
-        const entry = { g: fromTitle.g, c: fromTitle.c, s: 'listing title', i: (cached && cached.i) || null, d: true, t: Date.now() };
-        await saveItemCacheEntry(itemId, entry);
-        renderItemBadge('result', entry);
-        return;
-      }
-      const fromDoc = docFound || certsFromItemDoc(document, null, allowed);
-      docFound = null;
-      if (fromDoc.c.length) {
-        const entry = { g: fromDoc.g, c: fromDoc.c, s: 'listing details', i: (cached && cached.i) || null, d: true, t: Date.now() };
-        await saveItemCacheEntry(itemId, entry);
-        renderItemBadge('result', entry);
-        return;
-      }
-
-      // 2. Scan the listing's own gallery photos.
+      renderItemBadge('scanning', null, '', '');
       try {
+        // 1. Instant local checks (0 network requests): title and already-loaded listing DOM.
+        const fromTitle = certsFromLabelledText(pageTitle, allowed);
+        if (fromTitle.c.length) {
+          const entry = { g: fromTitle.g, c: fromTitle.c, s: 'listing title', i: (cached && cached.i) || null, d: true, t: Date.now() };
+          await saveItemCacheEntry(itemId, entry);
+          renderItemBadge('result', entry, '', '');
+          return;
+        }
+        const fromDoc = docFound || certsFromItemDoc(document, null, allowed);
+        docFound = null;
+        if (fromDoc.c.length) {
+          const entry = { g: fromDoc.g, c: fromDoc.c, s: 'listing details', i: (cached && cached.i) || null, d: true, t: Date.now() };
+          await saveItemCacheEntry(itemId, entry);
+          renderItemBadge('result', entry, '', '');
+          return;
+        }
+        if (!known.length && isExplicitlyUngraded(document)) {
+          const entry = { g: null, c: [], s: null, i: (cached && cached.i) || null, d: true, t: Date.now() };
+          await saveItemCacheEntry(itemId, entry);
+          renderItemBadge('result', entry, '', '');
+          return;
+        }
+
+        // 2. Scan the listing's own gallery photos.
         let galleryIds = galleryImageIds(document);
         if (!galleryIds.length) {
           await sleep(500);
@@ -2053,20 +2069,28 @@
         const toScan = (canSkipFirst ? galleryIds.filter((id) => id !== cached.i) : galleryIds).slice(0, MAX_DEEP_PHOTOS + 1);
         let found = { g: null, c: [] };
         let source = null;
+        let lastErr = null;
         for (let i = 0; i < toScan.length; i++) {
-          const res = await scanPhoto(toScan[i], hint, allowed);
-          if (res.c.length) {
-            found = res;
-            source = i === 0 && !canSkipFirst ? 'barcode in main photo' : 'another listing photo';
-            break;
+          if (toScan.length > 1) renderItemBadge('scanning', null, '', `${i + 1}/${toScan.length}`);
+          try {
+            const res = await scanPhoto(toScan[i], hint, allowed);
+            if (res.c.length) {
+              found = res;
+              source = i === 0 && !canSkipFirst ? 'barcode in main photo' : 'another listing photo';
+              break;
+            }
+          } catch (e) {
+            lastErr = e;
+            log('item photo scan failed', itemId, toScan[i], e);
           }
         }
+        if (!found.c.length && lastErr && toScan.length === 1) throw lastErr;
         const entry = { g: found.g, c: found.c, s: source, i: galleryIds[0] || (cached && cached.i) || null, d: true, t: Date.now() };
         await saveItemCacheEntry(itemId, entry);
-        renderItemBadge('result', entry);
+        renderItemBadge('result', entry, '', '');
       } catch (e) {
         warn('item page scan failed', itemId, e);
-        renderItemBadge('error', null, e && e.message ? e.message : 'scan failed');
+        renderItemBadge('error', null, e && e.message ? e.message : 'scan failed', '');
       }
     };
 
