@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         eBay PSA Cert Finder
 // @namespace    https://github.com/jdmoorman/ebay-psa-cert-userscript
-// @version      0.7.4
+// @version      0.8.1
 // @description  Reads PSA cert numbers from listing photos on eBay search results and flags listings whose cert falls in your range.
 // @author       jdmoorman
 // @license      MIT
@@ -97,6 +97,20 @@
       titleRe: /\bTAG(?!\s+TEAM\b)(?:\s+POK[EÉ]MON)?\s*(?:10|[1-9](?:\.5)?|GEM|MINT|PRISTINE|GRADED|SLAB)\b/i,
       certUrl: (c) => `https://my.taggrading.com/card/${c}`,
     },
+    {
+      id: 'CGC',
+      label: 'CGC',
+      defaultOn: false,
+      titleRe: /\bCGC\b/i,
+      certUrl: (c) => `https://www.cgccards.com/certlookup/${c}/`,
+    },
+    {
+      id: 'ACE',
+      label: 'ACE',
+      defaultOn: false,
+      titleRe: /\bACE(?!\s+(?:SPEC|TRAINER)\b)(?:\s+(?:GRAD(?:ED|ING)|10|[1-9](?:\.5)?|GEM|MINT|PRISTINE|SLAB|NM|EX|LP)\b)|\bPOP\s*\d+\s+ACE\b/i,
+      certUrl: (c) => `https://acegrading.com/cert/${c}`,
+    },
   ];
   const GRADER_MAP = Object.fromEntries(GRADERS.map((g) => [g.id, g]));
   const DEFAULT_GRADERS = Object.fromEntries(GRADERS.map((g) => [g.id, g.defaultOn]));
@@ -105,48 +119,99 @@
   // ---------------------------------------------------------------------------
   // Cert number parsing
   // ---------------------------------------------------------------------------
-  const PSA_CERT_LABEL_RE = /\bcert(?:ification)?\.?\s*(?:number|num\.?|no\.?|#)?\s*[:#]?\s*(\d{7,10})\b/gi;
+  const PSA_CERT_LABEL_RE = /\bcert(?:ification)?\.?\s*(?:number|num\.?|no\.?|#)?\s*[:#]?\s*(\d{7,9})\b/gi;
+  const PSA_CERT_SPEC_RE = /\bcert(?:ification)?\.?\s*(?:number|num\.?|no\.?|#)?\s*[:#]?\s*(\d{7,10})\b/gi;
   const TAG_CERT_LABEL_RE = /\bcert(?:ification)?\.?\s*(?:number|num\.?|no\.?|#)?\s*[:#]?\s*([A-Z]\d{7})\b/gi;
+  const CGC_CERT_LABEL_RE = /\bcert(?:ification)?\.?\s*(?:number|num\.?|no\.?|#)?\s*[:#]?\s*(\d{10,12})\b/gi;
+  const CGC_CERT_SPEC_RE = /\bcert(?:ification)?\.?\s*(?:number|num\.?|no\.?|#)?\s*[:#]?\s*(\d{8,12})\b/gi;
+  const ACE_CERT_LABEL_RE = /\bcert(?:ification)?\.?\s*(?:number|num\.?|no\.?|#)?\s*[:#]?\s*(\d{5,9})\b/gi;
   const PSA_CERT_URL_RE = /(?:^|psacard\.com\/)cert\/(\d{7,10})\b/i;
   const TAG_CERT_URL_RE = /taggrading\.com\/card\/([A-Z]\d{7})\b/i;
+  const CGC_CERT_URL_RE = /cgc(?:cards|comics)\.com\/certlookup\/(\d{7,12})\b/i;
+  const ACE_CERT_URL_RE = /acegrading\.com\/(?:cert|verify)\/(\d{5,9})\b/i;
 
   /** A barcode payload -> { grader, cert } or null. */
   function parseBarcode(text, allowed) {
     if (!text) return null;
     const allowPsa = !allowed || allowed.PSA;
     const allowTag = !allowed || allowed.TAG;
+    const allowCgc = !allowed || allowed.CGC;
+    const allowAce = !allowed || allowed.ACE;
     if (allowTag) {
       const tagUrl = text.match(TAG_CERT_URL_RE);
       if (tagUrl) return { grader: 'TAG', cert: tagUrl[1].toUpperCase() };
     }
+    if (allowCgc) {
+      const cgcUrl = text.match(CGC_CERT_URL_RE);
+      if (cgcUrl) return { grader: 'CGC', cert: cgcUrl[1] };
+    }
+    if (allowAce) {
+      const aceUrl = text.match(ACE_CERT_URL_RE);
+      if (aceUrl) return { grader: 'ACE', cert: aceUrl[1] };
+    }
     if (allowPsa) {
       const psaUrl = text.match(PSA_CERT_URL_RE);
       if (psaUrl) return { grader: 'PSA', cert: psaUrl[1] };
-      const t = text.trim();
-      if (/^\d{7,10}$/.test(t)) return { grader: 'PSA', cert: t };
     }
+    const t = text.trim();
+    if (allowCgc && /^\d{10,12}$/.test(t)) return { grader: 'CGC', cert: t };
+    if (allowAce && !allowPsa && !allowCgc && /^\d{5,9}$/.test(t)) return { grader: 'ACE', cert: t };
+    if (allowPsa && /^\d{7,9}$/.test(t)) return { grader: 'PSA', cert: t };
     return null;
   }
 
   /** Legacy helper returning just the cert string (kept for test harness compatibility). */
   function certFromBarcode(text) {
-    const r = parseBarcode(text, { PSA: true, TAG: true });
+    const r = parseBarcode(text, ALL_GRADERS);
     return r ? r.cert : null;
   }
 
   /** Cert numbers explicitly labelled in free text ("Cert #12345678", "Certification Number: …"). */
-  function certsFromLabelledText(text, allowed) {
+  function certsFromLabelledText(text, allowed, explicitGrader = null) {
     const str = text || '';
-    if (!allowed || allowed.PSA) {
+    if (explicitGrader) {
       const out = new Set();
-      for (const m of str.matchAll(PSA_CERT_LABEL_RE)) out.add(m[1]);
-      if (out.size) return { g: 'PSA', c: [...out] };
+      if (explicitGrader === 'TAG') {
+        for (const m of str.matchAll(TAG_CERT_LABEL_RE)) out.add(m[1].toUpperCase());
+        for (const m of str.matchAll(new RegExp(TAG_CERT_URL_RE.source, 'gi'))) out.add(m[1].toUpperCase());
+      } else if (explicitGrader === 'CGC') {
+        for (const m of str.matchAll(new RegExp(CGC_CERT_URL_RE.source, 'gi'))) out.add(m[1]);
+        for (const m of str.matchAll(CGC_CERT_SPEC_RE)) out.add(m[1]);
+      } else if (explicitGrader === 'ACE') {
+        for (const m of str.matchAll(new RegExp(ACE_CERT_URL_RE.source, 'gi'))) out.add(m[1]);
+        for (const m of str.matchAll(ACE_CERT_LABEL_RE)) out.add(m[1]);
+      } else if (explicitGrader === 'PSA') {
+        for (const m of str.matchAll(new RegExp(PSA_CERT_URL_RE.source, 'gi'))) out.add(m[1]);
+        for (const m of str.matchAll(PSA_CERT_SPEC_RE)) out.add(m[1]);
+      }
+      return out.size ? { g: explicitGrader, c: [...out] } : { g: null, c: [] };
     }
     if (!allowed || allowed.TAG) {
       const out = new Set();
       for (const m of str.matchAll(TAG_CERT_LABEL_RE)) out.add(m[1].toUpperCase());
       for (const m of str.matchAll(new RegExp(TAG_CERT_URL_RE.source, 'gi'))) out.add(m[1].toUpperCase());
       if (out.size) return { g: 'TAG', c: [...out] };
+    }
+    if (!allowed || allowed.CGC) {
+      const out = new Set();
+      for (const m of str.matchAll(new RegExp(CGC_CERT_URL_RE.source, 'gi'))) out.add(m[1]);
+      const re = (!allowed || !allowed.PSA) ? CGC_CERT_SPEC_RE : CGC_CERT_LABEL_RE;
+      for (const m of str.matchAll(re)) out.add(m[1]);
+      if (out.size) return { g: 'CGC', c: [...out] };
+    }
+    if (!allowed || allowed.ACE) {
+      const out = new Set();
+      for (const m of str.matchAll(new RegExp(ACE_CERT_URL_RE.source, 'gi'))) out.add(m[1]);
+      if (!allowed || (!allowed.PSA && !allowed.CGC)) {
+        for (const m of str.matchAll(ACE_CERT_LABEL_RE)) out.add(m[1]);
+      }
+      if (out.size) return { g: 'ACE', c: [...out] };
+    }
+    if (!allowed || allowed.PSA) {
+      const out = new Set();
+      for (const m of str.matchAll(new RegExp(PSA_CERT_URL_RE.source, 'gi'))) out.add(m[1]);
+      for (const m of str.matchAll(PSA_CERT_LABEL_RE)) out.add(m[1]);
+      if (out.size) return { g: 'PSA', c: [...out] };
     }
     return { g: null, c: [] };
   }
@@ -656,8 +721,8 @@
     return out;
   }
 
-  /** Horizontal unsharp + 3-row vertical smoothing tailored for low-res 1D vertical barcodes. */
-  function unsharp1D(imgData, amount = 2, useRed = false) {
+  /** Horizontal unsharp + vertical smoothing (radius `vRad`) tailored for low-res / noisy 1D vertical barcodes. */
+  function unsharp1D(imgData, amount = 2, useRed = false, vRad = 1) {
     const { width: w, height: h, data: s } = imgData;
     const g = new Float32Array(w * h);
     if (useRed) {
@@ -665,17 +730,37 @@
     } else {
       for (let i = 0, j = 0; i < g.length; i++, j += 4) g[i] = (s[j] * 77 + s[j + 1] * 150 + s[j + 2] * 29) >> 8;
     }
+    const vs = new Float32Array(w * h);
+    if (vRad <= 1) {
+      for (let y = 0; y < h; y++) {
+        const ym = y > 0 ? y - 1 : 0;
+        const yp = y < h - 1 ? y + 1 : h - 1;
+        for (let x = 0; x < w; x++) {
+          const idx = y * w + x;
+          vs[idx] = (g[ym * w + x] + 2 * g[idx] + g[yp * w + x]) * 0.25;
+        }
+      }
+    } else {
+      for (let y = 0; y < h; y++) {
+        const y0 = Math.max(0, y - vRad);
+        const y1 = Math.min(h - 1, y + vRad);
+        const inv = 1 / (y1 - y0 + 1);
+        for (let x = 0; x < w; x++) {
+          let sum = 0;
+          for (let yy = y0; yy <= y1; yy++) sum += g[yy * w + x];
+          vs[y * w + x] = sum * inv;
+        }
+      }
+    }
     const out = new ImageData(w, h);
     const d = out.data;
     for (let y = 0; y < h; y++) {
-      const ym = y > 0 ? y - 1 : 0;
-      const yp = y < h - 1 ? y + 1 : h - 1;
       for (let x = 0; x < w; x++) {
         const xm = x > 0 ? x - 1 : 0;
         const xp = x < w - 1 ? x + 1 : w - 1;
         const idx = y * w + x;
-        const cur = (g[ym * w + x] + 2 * g[idx] + g[yp * w + x]) * 0.25;
-        const blur = (g[y * w + xm] + 2 * g[idx] + g[y * w + xp]) * 0.25;
+        const cur = vs[idx];
+        const blur = (vs[y * w + xm] + 2 * cur + vs[y * w + xp]) * 0.25;
         const v = Math.max(0, Math.min(255, Math.round(cur + amount * (cur - blur))));
         const j = idx * 4;
         d[j] = d[j + 1] = d[j + 2] = v;
@@ -683,6 +768,187 @@
       }
     }
     return out;
+  }
+
+  /**
+   * CGC black-label slabs place their 10-digit Code 128 barcode ~5px from the solid black left frame,
+   * which violates Code 128's quiet-zone requirement. Crop just inside the bright silver/white label
+   * interior and pad clean white quiet zones on both sides.
+   */
+  function cgcQuietZoneCrop(topImg) {
+    const { width: W, height: H, data: s } = topImg;
+    let bestY0 = -1;
+    let bestY1 = -1;
+    const leftEdges = [];
+    for (let y = Math.round(H * 0.15); y < H; y += 2) {
+      let darkRun = 0;
+      let brightRun = 0;
+      let leftEdge = -1;
+      let brightCount = 0;
+      for (let x = Math.round(W * 0.04); x < Math.round(W * 0.85); x++) {
+        const i = (y * W + x) * 4;
+        const lum = (s[i] * 77 + s[i + 1] * 150 + s[i + 2] * 29) >> 8;
+        if (lum > 130) brightCount++;
+        if (leftEdge < 0) {
+          if (lum < 90) {
+            darkRun++;
+            brightRun = 0;
+          } else if (lum > 135 && darkRun >= 4) {
+            brightRun++;
+            if (brightRun >= 4) leftEdge = x - brightRun + 1;
+          } else if (brightRun === 0) {
+            darkRun = 0;
+          }
+        }
+      }
+      if (leftEdge >= 0 && brightCount > W * 0.25) {
+        if (bestY0 < 0) bestY0 = y;
+        bestY1 = y;
+        leftEdges.push(leftEdge);
+      }
+    }
+    if (leftEdges.length < 6) return null;
+    leftEdges.sort((a, b) => a - b);
+    const x0 = leftEdges[Math.floor(leftEdges.length * 0.75)] + 2;
+    const x1 = Math.min(W, Math.round(x0 + W * 0.65));
+    const y0 = Math.max(0, bestY0 - 6);
+    const y1 = Math.min(H, bestY1 + 10);
+    const sw = x1 - x0;
+    const sh = y1 - y0;
+    if (sw < 60 || sh < 20) return null;
+    const pad = 48;
+    const dw = sw + pad * 2;
+    const out = new ImageData(dw, sh);
+    out.data.fill(255);
+    for (let y = 0; y < sh; y++) {
+      const srcOff = ((y0 + y) * W + x0) * 4;
+      out.data.set(s.subarray(srcOff, srcOff + sw * 4), (y * dw + pad) * 4);
+    }
+    return out;
+  }
+
+  async function scanCgcBarcode(dec, src, W, H) {
+    const top = { x: 0, y: 0, w: W, h: Math.round(H * 0.42) };
+    const topLeft = { x: 0, y: 0, w: Math.round(W * 0.72), h: Math.round(H * 0.42) };
+    const base = { formats: ['Code128', 'QRCode'], tryRotate: false, tryInvert: false, tryDownscale: false };
+    const qrOpts = { formats: ['QRCode'], tryRotate: true, tryInvert: true, tryDownscale: true };
+    const extract = (texts) => [...new Set(texts.map((t) => parseBarcode(t, { CGC: true })).filter(Boolean).map((r) => r.cert))];
+
+    // 1. Fast native top-42% passes (Code 128 front barcode + crisp back-of-slab QR).
+    const topImg = grab(src, top, 1, false);
+    for (const extra of [base, { ...base, binarizer: 'FixedThreshold' }]) {
+      const certs = extract(await dec.read(topImg, extra));
+      if (certs.length) return certs;
+    }
+    await sleep(0);
+
+    const topSharp = unsharp1D(topImg, 1.5, false, 1);
+    for (const extra of [base, { ...base, binarizer: 'FixedThreshold' }]) {
+      const certs = extract(await dec.read(topSharp, extra));
+      if (certs.length) return certs;
+    }
+    await sleep(0);
+
+    // 2. Back-of-slab QR pass at native 1x (~5ms; CGC QRs sit top-center or top-right on the back).
+    for (const binarizer of ['LocalAverage', 'GlobalHistogram']) {
+      const certs = extract(await dec.read(topImg, { ...qrOpts, binarizer }));
+      if (certs.length) return certs;
+    }
+    await sleep(0);
+
+    // 3. CGC black-label quiet-zone crop (strips tight black left border and adds clean white quiet zone).
+    const qz = cgcQuietZoneCrop(topImg);
+    if (qz) {
+      for (const extra of [base, { ...base, binarizer: 'FixedThreshold' }]) {
+        const certs = extract(await dec.read(qz, extra));
+        if (certs.length) return certs;
+      }
+      await sleep(0);
+
+      let dw = qz.width * 2;
+      let dh = qz.height * 2;
+      if (dw * dh > 6e6) { const k = Math.sqrt(6e6 / (dw * dh)); dw = Math.round(dw * k); dh = Math.round(dh * k); }
+      const qz2x = lanczosGray(qz, dw, dh);
+      for (const imgData of [qz2x, unsharp1D(qz2x, 2, false, 3)]) {
+        for (const extra of [base, { ...base, binarizer: 'FixedThreshold' }]) {
+          const certs = extract(await dec.read(imgData, extra));
+          if (certs.length) return certs;
+        }
+        await sleep(0);
+      }
+    }
+
+    // 4. Upscaled top-left Code 128 + back-of-slab top QR fallback.
+    const tl2x = grab(src, topLeft, 2, true);
+    for (const extra of [base, { ...base, binarizer: 'FixedThreshold' }]) {
+      const certs = extract(await dec.read(tl2x, extra));
+      if (certs.length) return certs;
+    }
+    await sleep(0);
+
+    const top2x = grab(src, top, 2, true);
+    for (const imgData of [top2x, unsharp(top2x, 1.5)]) {
+      for (const binarizer of ['LocalAverage', 'GlobalHistogram']) {
+        const certs = extract(await dec.read(imgData, { ...qrOpts, binarizer }));
+        if (certs.length) return certs;
+      }
+      await sleep(0);
+    }
+
+    const fullData = grab(src, { x: 0, y: 0, w: W, h: H }, 1, false);
+    return extract(await dec.read(fullData, { ...base, tryRotate: true, tryInvert: true, tryDownscale: true }));
+  }
+
+  async function scanAceBarcode(dec, src, W, H) {
+    const top = { x: 0, y: 0, w: W, h: Math.round(H * 0.42) };
+    const topLeft = { x: 0, y: 0, w: Math.round(W * 0.72), h: Math.round(H * 0.45) };
+    const base = { formats: ['Code39', 'QRCode'], tryRotate: false, tryInvert: false, tryDownscale: false };
+    const qrOpts = { formats: ['QRCode'], tryRotate: true, tryInvert: true, tryDownscale: true };
+    const extract = (texts) => [...new Set(texts.map((t) => parseBarcode(t, { ACE: true })).filter(Boolean).map((r) => r.cert))];
+
+    // 1. Fast native top-42% passes (front Code 39 barcode + crisp back-of-slab QR).
+    const topImg = grab(src, top, 1, false);
+    for (const extra of [base, { ...base, binarizer: 'FixedThreshold' }]) {
+      const certs = extract(await dec.read(topImg, extra));
+      if (certs.length) return certs;
+    }
+    await sleep(0);
+
+    const topSharp = unsharp1D(topImg, 1.5, false, 1);
+    for (const extra of [base, { ...base, binarizer: 'FixedThreshold' }]) {
+      const certs = extract(await dec.read(topSharp, extra));
+      if (certs.length) return certs;
+    }
+    await sleep(0);
+
+    // 2. Back-of-slab QR pass at native 1x (~5ms; ACE QRs sit top-left on the back).
+    const tl1x = grab(src, topLeft, 1, false);
+    for (const binarizer of ['LocalAverage', 'GlobalHistogram']) {
+      const certs = extract(await dec.read(tl1x, { ...qrOpts, binarizer }));
+      if (certs.length) return certs;
+    }
+    await sleep(0);
+
+    // 3. Upscaled top-left 2x Lanczos + strong 1D unsharp (restores narrow 1.1px/module Code 39 gaps) + back QR.
+    const tl2x = grab(src, topLeft, 2, true);
+    for (const imgData of [tl2x, unsharp1D(tl2x, 2, false, 1), unsharp1D(tl2x, 5, false, 1), unsharp1D(tl2x, 2, false, 3)]) {
+      for (const extra of [base, { ...base, binarizer: 'FixedThreshold' }]) {
+        const certs = extract(await dec.read(imgData, extra));
+        if (certs.length) return certs;
+      }
+      await sleep(0);
+    }
+
+    for (const imgData of [tl2x, unsharp(tl2x, 1.5)]) {
+      for (const binarizer of ['LocalAverage', 'GlobalHistogram']) {
+        const certs = extract(await dec.read(imgData, { ...qrOpts, binarizer }));
+        if (certs.length) return certs;
+      }
+      await sleep(0);
+    }
+
+    const fullData = grab(src, { x: 0, y: 0, w: W, h: H }, 1, false);
+    return extract(await dec.read(fullData, { ...base, tryRotate: true, tryInvert: true, tryDownscale: true }));
   }
 
   async function scanTagQr(dec, src, W, H) {
@@ -735,13 +1001,35 @@
   async function scanPsaBarcode(dec, src, W, H) {
     const top = { x: 0, y: 0, w: W, h: Math.round(H * 0.4) };
     const full = { x: 0, y: 0, w: W, h: H };
-    const extract = (texts) => [...new Set(texts.map((t) => parseBarcode(t, { PSA: true })).filter(Boolean).map((r) => r.cert))];
+    let labelChecked = false;
+    let labelCache = null;
+    const getLabel = () => {
+      if (!labelChecked) {
+        labelChecked = true;
+        labelCache = findLabel(src, W, H);
+      }
+      return labelCache;
+    };
+    const extract = (texts) => {
+      const psa = [...new Set(texts.map((t) => parseBarcode(t, { PSA: true })).filter(Boolean).map((r) => r.cert))];
+      if (psa.length) return { g: 'PSA', c: psa };
+      // If a non-PSA slab (e.g. CGC 10-digit black label without "CGC" in the title) decoded here,
+      // classify it accurately right away instead of mislabeling or wasting fallback passes.
+      for (const t of texts) {
+        const other = parseBarcode(t, { TAG: true, CGC: true, ACE: true });
+        if (!other) continue;
+        if (other.grader === 'CGC' && /^\d{10,12}$/.test(t.trim()) && getLabel()) continue;
+        const allOther = [...new Set(texts.map((x) => parseBarcode(x, { [other.grader]: true })).filter(Boolean).map((r) => r.cert))];
+        if (allOther.length) return { g: other.grader, c: allOther };
+      }
+      return null;
+    };
 
     // 1. Fast native-scale top-40% passes (4-9ms each; resolves ~84% of all slabs before any upscaling).
     const topColor = grab(src, top, 1, false);
     for (const imgData of [topColor, redChannel(topColor), unsharp1D(topColor, 1.5, true)]) {
-      const certs = extract(await dec.read(imgData));
-      if (certs.length) return certs;
+      const hit = extract(await dec.read(imgData));
+      if (hit) return hit;
       await sleep(0); // let the page breathe between attempts
     }
 
@@ -749,41 +1037,41 @@
     //    If no red front border is found (e.g. back-of-slab photo), try a fast ~5ms native QR pass on top-right first.
     const topRight = { x: Math.round(W * 0.38), y: 0, w: W - Math.round(W * 0.38), h: Math.round(H * 0.45) };
     const qrOpts = { formats: ['QRCode'], tryRotate: true, tryInvert: true, tryDownscale: true };
-    const label = findLabel(src, W, H);
+    const label = getLabel();
     if (label) {
       const label1x = grab(src, label, 1, false);
       for (const extra of [undefined, { binarizer: 'FixedThreshold' }]) {
-        const certs = extract(await dec.read(label1x, extra));
-        if (certs.length) return certs;
+        const hit = extract(await dec.read(label1x, extra));
+        if (hit) return hit;
       }
       await sleep(0);
 
       const label2x = grab(src, label, 2, true);
       for (const imgData of [label2x, unsharp1D(label2x, 1.5)]) {
         for (const extra of [undefined, { binarizer: 'FixedThreshold' }]) {
-          const certs = extract(await dec.read(imgData, extra));
-          if (certs.length) return certs;
+          const hit = extract(await dec.read(imgData, extra));
+          if (hit) return hit;
         }
         await sleep(0);
       }
     } else {
       const qr1x = grab(src, topRight, 1, false);
       for (const binarizer of ['LocalAverage', 'GlobalHistogram']) {
-        const certs = extract(await dec.read(qr1x, { ...qrOpts, binarizer }));
-        if (certs.length) return certs;
+        const hit = extract(await dec.read(qr1x, { ...qrOpts, binarizer }));
+        if (hit) return hit;
       }
       await sleep(0);
     }
 
     // 3. Medium-cost top-40% fallbacks (only reached by ~9% of listings).
     {
-      const certs = extract(await dec.read(unsharp1D(topColor, 3, true)));
-      if (certs.length) return certs;
+      const hit = extract(await dec.read(unsharp1D(topColor, 3, true)));
+      if (hit) return hit;
       await sleep(0);
     }
     for (const scale of [1.5, 1.25]) {
-      const certs = extract(await dec.read(grab(src, top, scale, true)));
-      if (certs.length) return certs;
+      const hit = extract(await dec.read(grab(src, top, scale, true)));
+      if (hit) return hit;
       await sleep(0);
     }
 
@@ -791,16 +1079,16 @@
     if (label) {
       const sharp3x = unsharp1D(grab(src, label, 3, true), 3);
       for (const extra of [undefined, { binarizer: 'FixedThreshold' }]) {
-        const certs = extract(await dec.read(sharp3x, extra));
-        if (certs.length) return certs;
+        const hit = extract(await dec.read(sharp3x, extra));
+        if (hit) return hit;
       }
       await sleep(0);
     } else {
       const qr2x = grab(src, topRight, 2, true);
       for (const imgData of [qr2x, unsharp(qr2x, 1.5)]) {
         for (const binarizer of ['LocalAverage', 'GlobalHistogram']) {
-          const certs = extract(await dec.read(imgData, { ...qrOpts, binarizer }));
-          if (certs.length) return certs;
+          const hit = extract(await dec.read(imgData, { ...qrOpts, binarizer }));
+          if (hit) return hit;
         }
         await sleep(0);
       }
@@ -812,10 +1100,10 @@
       { tryRotate: true, tryDownscale: true, tryInvert: true },
       { tryRotate: true, tryDownscale: true, binarizer: 'FixedThreshold' },
     ]) {
-      const certs = extract(await dec.read(fullData, extra));
-      if (certs.length) return certs;
+      const hit = extract(await dec.read(fullData, extra));
+      if (hit) return hit;
     }
-    return [];
+    return null;
   }
 
   /**
@@ -835,9 +1123,16 @@
         if (allowed[g.id] && !order.includes(g.id)) order.push(g.id);
       }
       for (const g of order) {
+        if (g === 'PSA') {
+          const hit = await scanPsaBarcode(dec, photo.src, W, H);
+          if (hit && hit.c.length) return hit;
+          continue;
+        }
         const certs = g === 'TAG'
           ? await scanTagQr(dec, photo.src, W, H)
-          : await scanPsaBarcode(dec, photo.src, W, H);
+          : g === 'CGC'
+            ? await scanCgcBarcode(dec, photo.src, W, H)
+            : await scanAceBarcode(dec, photo.src, W, H);
         if (certs.length) return { g, c: certs };
       }
       return { g: null, c: [] };
@@ -894,19 +1189,56 @@
     return parts.join(' ');
   }
 
+  function parseProfessionalGrader(raw) {
+    const s = (raw || '').trim();
+    if (!s || /^(?:none|n\/?a|ungraded|no|not\s+graded|-+)$/i.test(s)) return null;
+    if (/\bPSA\b|Professional\s+Sports\s+Authenticator/i.test(s)) return { known: 'PSA', raw: s };
+    if (/\bCGC\b|Certified\s+Guaranty\s+Company/i.test(s)) return { known: 'CGC', raw: s };
+    if (/\bTAG\b|Technical\s+Authentication/i.test(s)) return { known: 'TAG', raw: s };
+    if (/\bACE\b/i.test(s)) return { known: 'ACE', raw: s };
+    return { known: null, unsupported: s };
+  }
+
+  function graderFromItemDoc(doc, html = null) {
+    const labels = doc.querySelectorAll('.ux-labels-values__labels, dt');
+    for (const lbl of labels) {
+      if (lbl.closest(EXCLUDED_ITEM_SECTIONS)) continue;
+      if (!/^Professional\s+Grader:?$/i.test(extractVisibleText(lbl))) continue;
+      const val = lbl.nextElementSibling || (lbl.parentElement && lbl.parentElement.querySelector('.ux-labels-values__values, dd'));
+      if (!val) continue;
+      const parsed = parseProfessionalGrader(extractVisibleText(val));
+      if (parsed) return parsed;
+    }
+    const jsonSources = html != null
+      ? [html]
+      : [...doc.querySelectorAll('script')].map((s) => s.textContent || '').filter((t) => t.includes('Professional Grader'));
+    for (const src of jsonSources) {
+      for (const m of src.matchAll(/"Professional Grader"[\s\S]{0,160}?"values"[\s\S]{0,120}?"(?:text|value)"\s*:\s*"([^"]{2,80})"/gi)) {
+        const parsed = parseProfessionalGrader(m[1]);
+        if (parsed) return parsed;
+      }
+    }
+    return null;
+  }
+
   function isExplicitlyUngraded(doc) {
     const specNodes = [...doc.querySelectorAll(ITEM_SPECIFICS_SEL)];
     if (!specNodes.length) return false;
     const specText = specNodes.map(extractVisibleText).join(' ');
-    return /\bGraded\s*:?\s*No\b/i.test(specText) && !/\bGraded\s*-\s*(?:PSA|TAG)\b/i.test(specText);
+    return /\bGraded\s*:?\s*No\b/i.test(specText) && !/\bGraded\s*-\s*(?:PSA|TAG|CGC|ACE)\b/i.test(specText);
   }
 
-  function certsFromItemDoc(doc, html = null, allowed = settings.graders) {
+  function certsFromItemDoc(doc, html = null, allowed = settings.graders, specGrader = undefined) {
+    const grader = specGrader === undefined ? graderFromItemDoc(doc, html) : specGrader;
+    if (grader && grader.unsupported) return { g: null, c: [] };
+    const explicit = grader && grader.known ? grader.known : null;
+    const effectiveAllowed = explicit ? { [explicit]: true } : allowed;
+
     // 1. Structured Item Specifics only (avoids leaking certs from seller feedback or recommended carousels).
     const specNodes = [...doc.querySelectorAll(ITEM_SPECIFICS_SEL)];
     if (specNodes.length) {
       const specText = specNodes.map(extractVisibleText).join(' ');
-      const fromSpecs = certsFromLabelledText(specText, allowed);
+      const fromSpecs = certsFromLabelledText(specText, effectiveAllowed, explicit);
       if (fromSpecs.c.length) return fromSpecs;
     }
 
@@ -914,30 +1246,41 @@
     const jsonSources = html != null
       ? [html]
       : [...doc.querySelectorAll('script')].map((s) => s.textContent || '').filter((t) => t.includes('Certification Number'));
-    if (allowed.PSA) {
+    const jsonCerts = (re, upper = false) => {
       const certs = new Set();
       for (const src of jsonSources) {
-        for (const m of src.matchAll(/"Certification Number"[[\]{},\s":a-zA-Z_-]{0,120}?"(\d{7,10})"/gi)) {
-          certs.add(m[1]);
-        }
+        for (const m of src.matchAll(re)) certs.add(upper ? m[1].toUpperCase() : m[1]);
       }
-      if (certs.size) return { g: 'PSA', c: [...certs] };
+      return [...certs];
+    };
+    if (effectiveAllowed.TAG) {
+      const c = jsonCerts(/"Certification Number"[[\]{},\s":a-zA-Z_-]{0,120}?"([A-Z]\d{7})"/gi, true);
+      if (c.length) return { g: 'TAG', c };
     }
-    if (allowed.TAG) {
-      const certs = new Set();
-      for (const src of jsonSources) {
-        for (const m of src.matchAll(/"Certification Number"[[\]{},\s":a-zA-Z_-]{0,120}?"([A-Z]\d{7})"/gi)) {
-          certs.add(m[1].toUpperCase());
-        }
-      }
-      if (certs.size) return { g: 'TAG', c: [...certs] };
+    if (effectiveAllowed.CGC) {
+      const re = explicit === 'CGC' || !effectiveAllowed.PSA
+        ? /"Certification Number"[[\]{},\s":a-zA-Z_-]{0,120}?"(\d{8,12})"/gi
+        : /"Certification Number"[[\]{},\s":a-zA-Z_-]{0,120}?"(\d{10,12})"/gi;
+      const c = jsonCerts(re);
+      if (c.length) return { g: 'CGC', c };
+    }
+    if (effectiveAllowed.ACE && (explicit === 'ACE' || (!effectiveAllowed.PSA && !effectiveAllowed.CGC))) {
+      const c = jsonCerts(/"Certification Number"[[\]{},\s":a-zA-Z_-]{0,120}?"(\d{5,9})"/gi);
+      if (c.length) return { g: 'ACE', c };
+    }
+    if (effectiveAllowed.PSA) {
+      const re = explicit === 'PSA'
+        ? /"Certification Number"[[\]{},\s":a-zA-Z_-]{0,120}?"(\d{7,10})"/gi
+        : /"Certification Number"[[\]{},\s":a-zA-Z_-]{0,120}?"(\d{7,9})"/gi;
+      const c = jsonCerts(re);
+      if (c.length) return { g: 'PSA', c };
     }
 
     // 3. Fallback: listing's own title + seller description only (never feedback or merch widgets).
     const ownNodes = [...doc.querySelectorAll(ITEM_OWN_TEXT_SEL)];
     if (ownNodes.length) {
       const ownText = ownNodes.map(extractVisibleText).join(' ');
-      const fromOwn = certsFromLabelledText(ownText, allowed);
+      const fromOwn = certsFromLabelledText(ownText, effectiveAllowed, explicit);
       if (fromOwn.c.length) return fromOwn;
     }
     return { g: null, c: [] };
@@ -994,13 +1337,18 @@
   async function deepScan(itemId, triedImgIds, hintGrader = null, allowed = settings.graders) {
     const html = await fetchItemPage(itemId);
     const doc = new DOMParser().parseFromString(html, 'text/html');
-    const fromText = certsFromItemDoc(doc, html, allowed);
+    const specGrader = graderFromItemDoc(doc, html);
+    if (specGrader && specGrader.unsupported) return { g: null, c: [], s: null };
+    const effectiveAllowed = specGrader && specGrader.known ? { [specGrader.known]: true } : allowed;
+    const effectiveHint = (specGrader && specGrader.known) || hintGrader;
+    const fromText = certsFromItemDoc(doc, html, effectiveAllowed, specGrader);
     if (fromText.c.length) return { g: fromText.g, c: fromText.c, s: 'listing details' };
-    if (!hintGrader && isExplicitlyUngraded(doc)) return { g: null, c: [], s: null };
+    if (!effectiveHint && isExplicitlyUngraded(doc)) return { g: null, c: [], s: null };
+    if (specGrader && specGrader.known && !allowed[specGrader.known]) return { g: null, c: [], s: null };
     const tried = new Set(triedImgIds || []);
     const photos = galleryImageIds(doc).filter((id) => !tried.has(id)).slice(0, MAX_DEEP_PHOTOS);
     for (const photoId of photos) {
-      const res = await scanPhoto(photoId, hintGrader, allowed);
+      const res = await scanPhoto(photoId, effectiveHint, effectiveAllowed);
       if (res.c.length) return { g: res.g, c: res.c, s: 'another listing photo' };
     }
     return { g: null, c: [], s: null };
@@ -1250,7 +1598,7 @@
   }
 
   const NON_ENGLISH_RE = /\b(chinese|dutch|french|german|indonesian|italian|japanese|jpn|jp|korean|polish|portuguese|russian|spanish|thai)\b/i;
-  const UNSUPPORTED_GRADER_RE = /\b(CGC|BGS|BECKETT|SGC|CSG|ARS|HGA|PCG|ACE(?=\s+(?:10|9|8|7|GEM|MINT|GRADED)\b))\b/i;
+  const UNSUPPORTED_GRADER_RE = /\b(BGS|BECKETT|SGC|CSG|ARS|HGA|PCG)\b/i;
 
   function nonEnglishLang(title) {
     const m = (title || '').match(NON_ENGLISH_RE);
@@ -1265,9 +1613,12 @@
   }
 
   function allowedGradersFor(title) {
-    if (!IS_WATCHLIST) return settings.graders;
     const known = matchedKnownGraders(title);
-    return known.length ? Object.fromEntries(known.map((id) => [id, true])) : ALL_GRADERS;
+    if (IS_WATCHLIST) {
+      return known.length ? Object.fromEntries(known.map((id) => [id, true])) : ALL_GRADERS;
+    }
+    const matchedEnabled = known.filter((id) => settings.graders[id]);
+    return matchedEnabled.length ? Object.fromEntries(matchedEnabled.map((id) => [id, true])) : settings.graders;
   }
 
   /** Returns the grader label if this listing is excluded by the current grader toggles, or null if allowed. */
@@ -1593,12 +1944,12 @@
             nodes.push(`${entryGrader}: `);
             appendCertLinks(nodes, entry.c, entryGrader);
             title = `${entryGrader} is turned off.`;
-          } else if (entryGrader === 'TAG') {
+          } else if (entryGrader !== 'PSA') {
             const hasRange = settings.min != null || settings.max != null;
             cls = hasRange ? 'psa-cf-match' : 'psa-cf-norange';
-            nodes.push('TAG: ');
-            appendCertLinks(nodes, entry.c, 'TAG');
-            title = `Found via ${entry.s || 'scan'}. Tap the number to open the TAG DIG report.`;
+            nodes.push(`${entryGrader}: `);
+            appendCertLinks(nodes, entry.c, entryGrader);
+            title = `Found via ${entry.s || 'scan'}. Tap the number to open the ${entryGrader} cert page.`;
           } else {
             const flags = entry.c.map(inRange);
             const anyMatch = flags.some((f) => f === true);
@@ -1714,8 +2065,8 @@
       el(
         'div',
         { className: 'psa-cf-row' },
-        el('div', null, el('label', { htmlFor: 'psa-cf-min' }, 'Cert from'), minInput),
-        el('div', null, el('label', { htmlFor: 'psa-cf-max' }, 'Cert to'), maxInput),
+        el('div', null, el('label', { htmlFor: 'psa-cf-min' }, 'PSA from'), minInput),
+        el('div', null, el('label', { htmlFor: 'psa-cf-max' }, 'PSA to'), maxInput),
       ),
       rangeWarn,
       el('label', { htmlFor: 'psa-cf-scale', className: 'psa-cf-scale-head' }, el('span', null, 'Badge size'), scaleVal),
@@ -1797,7 +2148,7 @@
     if (!ui || !panel || panel.hidden) return;
     const inverted = settings.min != null && settings.max != null && settings.min > settings.max;
     ui.rangeWarn.hidden = !inverted;
-    if (inverted) ui.rangeWarn.textContent = 'Note: "Cert from" is greater than "Cert to", so nothing can match.';
+    if (inverted) ui.rangeWarn.textContent = 'Note: "PSA from" is greater than "PSA to", so nothing can match.';
     ui.noticeEl.textContent = status.notice;
   }
 
@@ -1818,7 +2169,10 @@
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
     const out = {};
     for (const [k, v] of Object.entries(raw)) {
-      if (v && typeof v === 'object' && Array.isArray(v.c)) out[k] = v;
+      if (!v || typeof v !== 'object' || !Array.isArray(v.c)) continue;
+      // Drop legacy misclassified 10-digit CGC certs that older versions cached as PSA.
+      if ((v.g || 'PSA') === 'PSA' && v.c.some((c) => /^\d{10,}$/.test(c))) continue;
+      out[k] = v;
     }
     return out;
   }
@@ -1960,11 +2314,17 @@
     const titleEl = document.querySelector('h1.x-item-title__mainTitle, .x-item-title, h1');
     const pageTitle = ((titleEl && titleEl.textContent) || document.title || '').trim();
     const known = matchedKnownGraders(pageTitle);
+    const specGrader = graderFromItemDoc(document);
 
     // Stay invisible on unrelated eBay listings (non-cards, unsupported graders) unless already cached or cert is in details.
+    if (specGrader && specGrader.unsupported && !known.length && !cached) return;
+
     let allowed;
     let hint = null;
-    if (known.length) {
+    if (specGrader && specGrader.known) {
+      allowed = { [specGrader.known]: true };
+      hint = specGrader.known;
+    } else if (known.length) {
       allowed = Object.fromEntries(known.map((id) => [id, true]));
       hint = known.length === 1 ? known[0] : null;
     } else {
@@ -1972,8 +2332,8 @@
     }
 
     let docFound = null;
-    if (!cached && !known.length) {
-      docFound = certsFromItemDoc(document, null, ALL_GRADERS);
+    if (!cached && !known.length && !(specGrader && specGrader.known)) {
+      docFound = certsFromItemDoc(document, null, ALL_GRADERS, specGrader);
       if (!docFound.c.length) return;
     }
 
@@ -2018,12 +2378,12 @@
         title = errMsg;
       } else if (entry && entry.c.length) {
         const entryGrader = entry.g || 'PSA';
-        if (entryGrader === 'TAG') {
+        if (entryGrader !== 'PSA') {
           const hasRange = settings.min != null || settings.max != null;
           cls = hasRange ? 'psa-cf-match' : 'psa-cf-norange';
-          nodes.push('TAG: ');
-          appendCertLinks(nodes, entry.c, 'TAG');
-          title = `Found via ${entry.s || 'scan'}. Tap the number to open the TAG DIG report.`;
+          nodes.push(`${entryGrader}: `);
+          appendCertLinks(nodes, entry.c, entryGrader);
+          title = `Found via ${entry.s || 'scan'}. Tap the number to open the ${entryGrader} cert page.`;
         } else {
           const flags = entry.c.map(inRange);
           const anyMatch = flags.some((f) => f === true);
@@ -2055,7 +2415,7 @@
           renderItemBadge('result', entry, '', '');
           return;
         }
-        const fromDoc = docFound || certsFromItemDoc(document, null, allowed);
+        const fromDoc = docFound || certsFromItemDoc(document, null, allowed, specGrader);
         docFound = null;
         if (fromDoc.c.length) {
           const entry = { g: fromDoc.g, c: fromDoc.c, s: 'listing details', i: (cached && cached.i) || null, d: true, t: Date.now() };
@@ -2063,7 +2423,7 @@
           renderItemBadge('result', entry, '', '');
           return;
         }
-        if (!known.length && isExplicitlyUngraded(document)) {
+        if (!known.length && !(specGrader && specGrader.known) && isExplicitlyUngraded(document)) {
           const entry = { g: null, c: [], s: null, i: (cached && cached.i) || null, d: true, t: Date.now() };
           await saveItemCacheEntry(itemId, entry);
           renderItemBadge('result', entry, '', '');
@@ -2112,7 +2472,8 @@
       if (itemState === 'error') runScan();
     });
 
-    if (cached && isFresh(cached) && (cached.c.length > 0 || cached.d)) {
+    const cacheGraderConflict = !!(specGrader && specGrader.known && cached && cached.c.length && (cached.g || 'PSA') !== specGrader.known);
+    if (cached && isFresh(cached) && !cacheGraderConflict && (cached.c.length > 0 || cached.d)) {
       renderItemBadge('result', cached);
       return;
     }
