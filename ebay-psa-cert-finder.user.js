@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         eBay PSA Cert Finder
 // @namespace    https://github.com/jdmoorman/ebay-psa-cert-userscript
-// @version      0.6.0
+// @version      0.6.1
 // @description  Reads PSA cert numbers from listing photos on eBay search results and flags listings whose cert falls in your range.
 // @author       jdmoorman
 // @license      MIT
@@ -470,11 +470,13 @@
       h = Math.round(h * k);
     }
     if (sharp) {
-      const sw = Math.max(1, Math.round(r.w));
-      const sh = Math.max(1, Math.round(r.h));
+      const sx = Math.max(0, Math.floor(r.x));
+      const sy = Math.max(0, Math.floor(r.y));
+      const sw = Math.max(1, Math.min(Math.round(r.w), (src.naturalWidth || src.width) - sx));
+      const sh = Math.max(1, Math.min(Math.round(r.h), (src.naturalHeight || src.height) - sy));
       work.width = sw;
       work.height = sh;
-      wctx.drawImage(src, r.x, r.y, r.w, r.h, 0, 0, sw, sh);
+      wctx.drawImage(src, sx, sy, sw, sh, 0, 0, sw, sh);
       return lanczosGray(wctx.getImageData(0, 0, sw, sh), w, h);
     }
     work.width = w;
@@ -587,10 +589,10 @@
       }
     }
     const pad = (bottom - top) * 0.1;
-    const x0 = Math.max(0, (left - pad) / k);
-    const y0 = Math.max(0, (top - pad) / k);
-    const x1 = Math.min(W, (right + 1 + pad) / k);
-    const y1 = Math.min(H, (bottom + 1 + pad) / k);
+    const x0 = Math.max(0, Math.floor((left - pad) / k));
+    const y0 = Math.max(0, Math.floor((top - pad) / k));
+    const x1 = Math.min(W, Math.ceil((right + 1 + pad) / k));
+    const y1 = Math.min(H, Math.ceil((bottom + 1 + pad) / k));
     return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
   }
 
@@ -633,6 +635,48 @@
           g[yp * w + xm] + 2 * g[yp * w + x] + g[yp * w + xp]
         ) / 16;
         const v = Math.max(0, Math.min(255, Math.round(g[idx] + amount * (g[idx] - blur))));
+        const j = idx * 4;
+        d[j] = d[j + 1] = d[j + 2] = v;
+        d[j + 3] = 255;
+      }
+    }
+    return out;
+  }
+
+  /** Extract the red channel as grayscale so bright red PSA borders turn white and restore barcode quiet zones. */
+  function redChannel(imgData) {
+    const { width: w, height: h, data: s } = imgData;
+    const out = new ImageData(w, h);
+    const d = out.data;
+    for (let i = 0; i < s.length; i += 4) {
+      const v = s[i];
+      d[i] = d[i + 1] = d[i + 2] = v;
+      d[i + 3] = 255;
+    }
+    return out;
+  }
+
+  /** Horizontal unsharp + 3-row vertical smoothing tailored for low-res 1D vertical barcodes. */
+  function unsharp1D(imgData, amount = 2, useRed = false) {
+    const { width: w, height: h, data: s } = imgData;
+    const g = new Float32Array(w * h);
+    if (useRed) {
+      for (let i = 0, j = 0; i < g.length; i++, j += 4) g[i] = s[j];
+    } else {
+      for (let i = 0, j = 0; i < g.length; i++, j += 4) g[i] = (s[j] * 77 + s[j + 1] * 150 + s[j + 2] * 29) >> 8;
+    }
+    const out = new ImageData(w, h);
+    const d = out.data;
+    for (let y = 0; y < h; y++) {
+      const ym = y > 0 ? y - 1 : 0;
+      const yp = y < h - 1 ? y + 1 : h - 1;
+      for (let x = 0; x < w; x++) {
+        const xm = x > 0 ? x - 1 : 0;
+        const xp = x < w - 1 ? x + 1 : w - 1;
+        const idx = y * w + x;
+        const cur = (g[ym * w + x] + 2 * g[idx] + g[yp * w + x]) * 0.25;
+        const blur = (g[y * w + xm] + 2 * g[idx] + g[y * w + xp]) * 0.25;
+        const v = Math.max(0, Math.min(255, Math.round(cur + amount * (cur - blur))));
         const j = idx * 4;
         d[j] = d[j + 1] = d[j + 2] = v;
         d[j + 3] = 255;
@@ -699,6 +743,14 @@
       await sleep(0); // let the page breathe between attempts
     }
 
+    // Red channel erases the bright red PSA border to white, restoring tight left quiet zones (especially on 8-digit ITF slabs).
+    const topColor = grab(src, top, 1, false);
+    for (const imgData of [redChannel(topColor), unsharp1D(topColor, 1.5, true), unsharp1D(topColor, 3, true)]) {
+      const certs = extract(await dec.read(imgData));
+      if (certs.length) return certs;
+      await sleep(0);
+    }
+
     // Only pay for label segmentation when the top-40% crops didn't decode.
     const label = findLabel(src, W, H);
     if (label) {
@@ -706,6 +758,15 @@
         const imgData = grab(src, label, scale, sharp);
         for (const extra of [undefined, { binarizer: 'FixedThreshold' }]) {
           const certs = extract(await dec.read(imgData, extra));
+          if (certs.length) return certs;
+        }
+        await sleep(0);
+      }
+      // Restore 1px-wide gaps in low-res or tightly packed 1D barcodes (e.g. 9-digit certs ~1.2 px/module).
+      for (const [scale, amt] of [[2, 1.5], [3, 3]]) {
+        const sharpData = unsharp1D(grab(src, label, scale, true), amt);
+        for (const extra of [undefined, { binarizer: 'FixedThreshold' }]) {
+          const certs = extract(await dec.read(sharpData, extra));
           if (certs.length) return certs;
         }
         await sleep(0);
