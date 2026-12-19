@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         eBay PSA Cert Finder
 // @namespace    https://github.com/jdmoorman/ebay-psa-cert-userscript
-// @version      0.6.1
+// @version      0.7.0
 // @description  Reads PSA cert numbers from listing photos on eBay search results and flags listings whose cert falls in your range.
 // @author       jdmoorman
 // @license      MIT
@@ -1035,6 +1035,15 @@
   const CARD_MARKER_SEL = '.s-card, .s-item, .su-item-card, .s-item-card, .m-item-3';
   const TITLE_SEL = '.s-card__title, .s-item__title, .su-item-card__title, .m-item-3-col__title, [role="heading"]';
   const MEDIA_SEL = '.su-card-container__media, .s-card__media-wrapper, .su-media-container, .s-item__image-section, .s-item__image, .m-item-3-col__column--image, .m-item-3-col__column--imageResize';
+  const ITEM_MEDIA_SEL = [
+    '.ux-image-carousel-container',
+    '.ux-image-grid-container',
+    '.ux-image-carousel',
+    '#PicturePanel',
+    '.vi-image-gallery',
+    '[class*="picture-panel"]',
+    '[class*="image-carousel"]',
+  ].join(',');
 
   function itemIdOf(a) {
     const m = (a.getAttribute('href') || '').match(ITEM_RE);
@@ -1345,7 +1354,7 @@
   // ---------------------------------------------------------------------------
   const CSS = `
   .psa-cf-badge{display:block!important;position:absolute!important;top:6px!important;left:6px!important;right:auto!important;bottom:auto!important;
-    width:auto!important;height:auto!important;z-index:5;max-width:calc(100% - 12px);box-sizing:border-box;
+    width:auto!important;height:auto!important;z-index:10;max-width:calc(100% - 12px);box-sizing:border-box;
     font:600 calc(12px * var(--psa-cf-scale, 1.5))/1.25 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;
     padding:calc(4px * var(--psa-cf-scale, 1.5)) calc(7px * var(--psa-cf-scale, 1.5));border-radius:calc(6px * var(--psa-cf-scale, 1.5));
     color:#fff;background:rgba(0,0,0,.55);box-shadow:0 1px 3px rgba(0,0,0,.3);pointer-events:auto;cursor:default;
@@ -1363,25 +1372,10 @@
   @media (hover: hover) and (pointer: fine){.psa-cf-card-nomatch:hover{opacity:.75;filter:grayscale(15%)}}
   .psa-cf-card-nomatch.psa-cf-reveal{opacity:.75;filter:grayscale(15%)}
   .psa-cf-card-norange{outline:var(--psa-cf-border, 4px) solid #0969da!important;outline-offset:calc(-1 * var(--psa-cf-border, 4px));border-radius:10px}
-  #psa-cf-fab{position:fixed;right:12px;bottom:12px;z-index:2147483646;border:0;border-radius:20px;padding:9px 14px;
+  #psa-cf-fab{position:fixed;right:12px;bottom:calc(12px + env(safe-area-inset-bottom, 0px));z-index:2147483646;border:0;border-radius:20px;padding:9px 14px;
     font:700 14px/1 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;color:#fff;background:#1f2328;
     box-shadow:0 2px 8px rgba(0,0,0,.35);cursor:pointer}
-  #psa-cf-item-badge{position:fixed;right:12px;bottom:calc(12px + env(safe-area-inset-bottom, 0px));z-index:2147483646;
-    display:inline-flex;align-items:center;gap:8px;max-width:calc(100vw - 24px);box-sizing:border-box;
-    border-radius:20px;padding:9px 14px;color:#fff;background:#1f2328;box-shadow:0 2px 8px rgba(0,0,0,.35);
-    font:700 14px/1.25 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;letter-spacing:.1px}
-  #psa-cf-item-badge a{color:inherit;text-decoration:underline;text-underline-offset:2px}
-  #psa-cf-item-badge a.psa-cf-item-main{text-decoration:none}
-  #psa-cf-item-badge a.psa-cf-item-main .psa-cf-item-num{text-decoration:underline;text-underline-offset:2px}
-  #psa-cf-item-badge.psa-cf-match{background:#1a7f37}
-  #psa-cf-item-badge.psa-cf-nomatch{background:rgba(70,70,70,.9)}
-  #psa-cf-item-badge.psa-cf-norange{background:#0969da}
-  #psa-cf-item-badge.psa-cf-none{background:rgba(70,70,70,.85)}
-  #psa-cf-item-badge.psa-cf-error{background:#9a6700;cursor:pointer}
-  #psa-cf-item-badge .psa-cf-item-close{border:0;background:transparent;color:inherit;opacity:.75;cursor:pointer;
-    font:700 16px/1 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;padding:0 0 0 2px;margin:0}
-  #psa-cf-item-badge .psa-cf-item-close:hover{opacity:1}
-  #psa-cf-panel{position:fixed;right:12px;bottom:58px;z-index:2147483647;width:min(340px,calc(100vw - 24px));box-sizing:border-box;
+  #psa-cf-panel{position:fixed;right:12px;bottom:calc(58px + env(safe-area-inset-bottom, 0px));z-index:2147483647;width:min(340px,calc(100vw - 24px));box-sizing:border-box;
     background:#fff;color:#1f2328;border-radius:12px;box-shadow:0 6px 24px rgba(0,0,0,.3);padding:14px 16px;
     font:14px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif}
   #psa-cf-panel[hidden]{display:none}
@@ -1444,6 +1438,19 @@
     render(rec);
   }
 
+  function appendCertLinks(nodes, certs, graderId) {
+    const grader = GRADER_MAP[graderId] || GRADER_MAP.PSA;
+    certs.forEach((c, idx) => {
+      if (idx > 0) nodes.push(', ');
+      const safeCert = String(c).replace(/[^A-Za-z0-9]/g, '');
+      nodes.push(el('a', {
+        href: grader.certUrl(safeCert),
+        target: '_blank',
+        rel: 'noopener noreferrer',
+      }, safeCert));
+    });
+  }
+
   function render(rec) {
     const b = rec.badge;
     if (!b) return;
@@ -1451,35 +1458,23 @@
     let cls = '';
     let title = '';
     const nodes = [];
-    const appendCertLinks = (certs, graderId) => {
-      const grader = GRADER_MAP[graderId] || GRADER_MAP.PSA;
-      certs.forEach((c, idx) => {
-        if (idx > 0) nodes.push(', ');
-        const safeCert = String(c).replace(/[^A-Za-z0-9]/g, '');
-        nodes.push(el('a', {
-          href: grader.certUrl(safeCert),
-          target: '_blank',
-          rel: 'noopener noreferrer',
-        }, safeCert));
-      });
-    };
     const entryGrader = (entry && entry.g) || 'PSA';
     const excl = excludedGrader(rec.title);
     const lang = !IS_WATCHLIST && settings.englishOnly ? nonEnglishLang(rec.title) : null;
     if (excl) {
       cls = 'psa-cf-none';
       nodes.push(excl === 'Off' ? 'Filters off' : excl);
-      if (entry && entry.c.length) { nodes.push(': '); appendCertLinks(entry.c, entryGrader); }
+      if (entry && entry.c.length) { nodes.push(': '); appendCertLinks(nodes, entry.c, entryGrader); }
       title = excl === 'Off' ? 'No graders enabled.' : `Skipped: listing title indicates ${excl}.`;
     } else if (lang) {
       cls = 'psa-cf-none';
       nodes.push(lang);
-      if (entry && entry.c.length) { nodes.push(': '); appendCertLinks(entry.c, entryGrader); }
+      if (entry && entry.c.length) { nodes.push(': '); appendCertLinks(nodes, entry.c, entryGrader); }
       title = `Filtered out: listing title indicates ${lang}.`;
     } else if (!IS_WATCHLIST && settings.dimViewed && viewed[rec.itemId]) {
       cls = 'psa-cf-none';
       nodes.push('Viewed');
-      if (entry && entry.c.length) { nodes.push(': '); appendCertLinks(entry.c, entryGrader); }
+      if (entry && entry.c.length) { nodes.push(': '); appendCertLinks(nodes, entry.c, entryGrader); }
       title = 'Already viewed.';
     } else switch (rec.view) {
       case 'idle':
@@ -1510,18 +1505,18 @@
           if (IS_WATCHLIST) {
             cls = 'psa-cf-norange';
             nodes.push(`${entryGrader}: `);
-            appendCertLinks(entry.c, entryGrader);
+            appendCertLinks(nodes, entry.c, entryGrader);
             title = `Found via ${entry.s || 'scan'}. Tap the number to open the ${entryGrader} cert page.`;
           } else if (!settings.graders[entryGrader]) {
             cls = 'psa-cf-none';
             nodes.push(`${entryGrader}: `);
-            appendCertLinks(entry.c, entryGrader);
+            appendCertLinks(nodes, entry.c, entryGrader);
             title = `${entryGrader} is turned off.`;
           } else if (entryGrader === 'TAG') {
             const hasRange = settings.min != null || settings.max != null;
             cls = hasRange ? 'psa-cf-match' : 'psa-cf-norange';
             nodes.push('TAG: ');
-            appendCertLinks(entry.c, 'TAG');
+            appendCertLinks(nodes, entry.c, 'TAG');
             title = `Found via ${entry.s || 'scan'}. Tap the number to open the TAG DIG report.`;
           } else {
             const flags = entry.c.map(inRange);
@@ -1529,7 +1524,7 @@
             cls = flags[0] === null ? 'psa-cf-norange' : anyMatch ? 'psa-cf-match' : 'psa-cf-nomatch';
             const prefix = flags[0] === null || anyMatch ? 'PSA: ' : 'Out of range: ';
             nodes.push(prefix);
-            appendCertLinks(entry.c, 'PSA');
+            appendCertLinks(nodes, entry.c, 'PSA');
             title = `Found via ${entry.s || 'scan'}. Tap the number to verify on psacard.com.`;
           }
         } else if (entry.d) {
@@ -1558,7 +1553,11 @@
     }
   }
 
-  const renderAll = () => recsById.forEach((recs) => recs.forEach(render));
+  let onRenderAllExtra = null;
+  const renderAll = () => {
+    recsById.forEach((recs) => recs.forEach(render));
+    if (onRenderAllExtra) onRenderAllExtra();
+  };
 
   // ---------------------------------------------------------------------------
   // UI: floating button + settings panel
@@ -1845,6 +1844,15 @@
     await store.set('cache', cache);
   }
 
+  function findItemMediaHost() {
+    for (const sel of ITEM_MEDIA_SEL.split(',')) {
+      const node = document.querySelector(sel.trim());
+      if (node) return node;
+    }
+    const img = document.querySelector('img[src*="ebayimg.com/images/g/"]');
+    return img && img.parentElement ? img.parentElement : null;
+  }
+
   async function runItemPage(itemId) {
     const [, rawCache] = await Promise.all([
       itemId ? markViewed(itemId) : Promise.resolve(),
@@ -1881,81 +1889,72 @@
     }
 
     injectCss();
-    const badge = el('div', { id: 'psa-cf-item-badge', role: 'status' });
-    const content = el('span', { className: 'psa-cf-item-content' });
-    const closeBtn = el('button', {
-      type: 'button',
-      className: 'psa-cf-item-close',
-      'aria-label': 'Dismiss cert badge',
-      title: 'Dismiss',
-    }, '×');
-    closeBtn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      badge.remove();
-    });
-    badge.append(content, closeBtn);
-    document.body.appendChild(badge);
+    buildPanel();
+
+    const badge = document.createElement('psa-cf-badge');
+    badge.className = 'psa-cf-badge';
+    const mountItemBadge = () => {
+      const host = findItemMediaHost();
+      if (!host) return false;
+      if (getComputedStyle(host).position === 'static') host.style.position = 'relative';
+      if (badge.parentElement !== host) host.appendChild(badge);
+      return true;
+    };
+    mountItemBadge();
+
+    // Re-attach if eBay hydrates/replaces the listing photo viewer.
+    new MutationObserver((muts) => {
+      if (muts.every(isOwnMutation)) return;
+      if (!badge.isConnected) mountItemBadge();
+    }).observe(document.body, { childList: true, subtree: true });
 
     let itemState = 'scanning';
-    const renderItemBadge = (state, entry, errMsg = '') => {
+    let currentEntry = null;
+    let currentErr = '';
+    const renderItemBadge = (state = itemState, entry = currentEntry, errMsg = currentErr) => {
       itemState = state;
+      currentEntry = entry;
+      currentErr = errMsg;
+      if (!badge.isConnected) mountItemBadge();
       let cls = '';
       let title = '';
       const nodes = [];
       if (state === 'scanning') {
         nodes.push('Reading cert…');
       } else if (state === 'error') {
-        cls = 'psa-cf-error';
+        cls = 'psa-cf-error psa-cf-tap';
         nodes.push('Error · tap to retry');
         title = errMsg;
       } else if (entry && entry.c.length) {
         const entryGrader = entry.g || 'PSA';
-        const grader = GRADER_MAP[entryGrader] || GRADER_MAP.PSA;
-        let prefix;
         if (entryGrader === 'TAG') {
           const hasRange = settings.min != null || settings.max != null;
           cls = hasRange ? 'psa-cf-match' : 'psa-cf-norange';
-          prefix = 'TAG: ';
-          title = `Found via ${entry.s || 'scan'}. Click to open the TAG DIG report.`;
+          nodes.push('TAG: ');
+          appendCertLinks(nodes, entry.c, 'TAG');
+          title = `Found via ${entry.s || 'scan'}. Tap the number to open the TAG DIG report.`;
         } else {
           const flags = entry.c.map(inRange);
           const anyMatch = flags.some((f) => f === true);
           cls = flags[0] === null ? 'psa-cf-norange' : anyMatch ? 'psa-cf-match' : 'psa-cf-nomatch';
-          prefix = flags[0] === null || anyMatch ? 'PSA: ' : 'Out of range: ';
-          title = `Found via ${entry.s || 'scan'}. Click to verify on psacard.com.`;
-        }
-        if (entry.c.length === 1) {
-          const safeCert = String(entry.c[0]).replace(/[^A-Za-z0-9]/g, '');
-          nodes.push(el('a', {
-            className: 'psa-cf-item-main',
-            href: grader.certUrl(safeCert),
-            target: '_blank',
-            rel: 'noopener noreferrer',
-          }, prefix, el('span', { className: 'psa-cf-item-num' }, safeCert)));
-        } else {
+          const prefix = flags[0] === null || anyMatch ? 'PSA: ' : 'Out of range: ';
           nodes.push(prefix);
-          entry.c.forEach((c, idx) => {
-            if (idx > 0) nodes.push(', ');
-            const safeCert = String(c).replace(/[^A-Za-z0-9]/g, '');
-            nodes.push(el('a', {
-              href: grader.certUrl(safeCert),
-              target: '_blank',
-              rel: 'noopener noreferrer',
-            }, safeCert));
-          });
+          appendCertLinks(nodes, entry.c, 'PSA');
+          title = `Found via ${entry.s || 'scan'}. Tap the number to verify on psacard.com.`;
         }
       } else {
         cls = 'psa-cf-none';
         nodes.push('No cert found');
         title = 'No readable barcode/QR in the photos and no cert number in the listing details.';
       }
-      badge.className = cls;
+      badge.className = cls ? `psa-cf-badge ${cls}` : 'psa-cf-badge';
       badge.title = title;
-      content.replaceChildren(...nodes.map((n) => (typeof n === 'string' ? document.createTextNode(n) : n)));
+      badge.replaceChildren(...nodes.map((n) => (typeof n === 'string' ? document.createTextNode(n) : n)));
     };
+    onRenderAllExtra = () => renderItemBadge();
 
     const runScan = async () => {
-      renderItemBadge('scanning');
+      renderItemBadge('scanning', null, '');
       // 1. Instant local checks (0 network requests): title and already-loaded listing DOM.
       const fromTitle = certsFromLabelledText(pageTitle, allowed);
       if (fromTitle.c.length) {
@@ -2002,7 +2001,9 @@
     };
 
     badge.addEventListener('click', (e) => {
-      if (e.target.closest('a, button')) return;
+      e.stopPropagation();
+      if (e.target.closest('a')) return;
+      e.preventDefault();
       if (itemState === 'error') runScan();
     });
 
