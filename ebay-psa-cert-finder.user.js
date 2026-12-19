@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         eBay PSA Cert Finder
 // @namespace    https://github.com/jdmoorman/ebay-psa-cert-userscript
-// @version      0.7.3
+// @version      0.7.4
 // @description  Reads PSA cert numbers from listing photos on eBay search results and flags listings whose cert falls in your range.
 // @author       jdmoorman
 // @license      MIT
@@ -1539,11 +1539,12 @@
     const entryGrader = (entry && entry.g) || 'PSA';
     const excl = excludedGrader(rec.title);
     const lang = !IS_WATCHLIST && settings.englishOnly ? nonEnglishLang(rec.title) : null;
-    if (excl) {
+    let hideBadge = false;
+    if (excl && excl !== 'Off') {
       cls = 'psa-cf-none';
-      nodes.push(excl === 'Off' ? 'Filters off' : excl);
+      nodes.push(excl);
       if (entry && entry.c.length) { nodes.push(': '); appendCertLinks(nodes, entry.c, entryGrader); }
-      title = excl === 'Off' ? 'No graders enabled.' : `Skipped: listing title indicates ${excl}.`;
+      title = `Skipped: listing title indicates ${excl}.`;
     } else if (lang) {
       cls = 'psa-cf-none';
       nodes.push(lang);
@@ -1554,6 +1555,8 @@
       nodes.push('Viewed');
       if (entry && entry.c.length) { nodes.push(': '); appendCertLinks(nodes, entry.c, entryGrader); }
       title = 'Already viewed.';
+    } else if (excl === 'Off') {
+      hideBadge = true;
     } else switch (rec.view) {
       case 'idle':
       case 'queued':
@@ -1622,12 +1625,12 @@
       b.hidden = !!(excl && !(entry && entry.c.length));
       rec.el.classList.remove('psa-cf-card-match', 'psa-cf-card-nomatch', 'psa-cf-reveal', 'psa-cf-card-norange');
     } else {
-      b.hidden = false;
-      const isNoMatch = b.classList.contains('psa-cf-nomatch') || b.classList.contains('psa-cf-none');
-      rec.el.classList.toggle('psa-cf-card-match', b.classList.contains('psa-cf-match'));
+      b.hidden = hideBadge;
+      const isNoMatch = !hideBadge && (b.classList.contains('psa-cf-nomatch') || b.classList.contains('psa-cf-none'));
+      rec.el.classList.toggle('psa-cf-card-match', !hideBadge && b.classList.contains('psa-cf-match'));
       rec.el.classList.toggle('psa-cf-card-nomatch', isNoMatch);
       if (!isNoMatch) rec.el.classList.remove('psa-cf-reveal');
-      rec.el.classList.toggle('psa-cf-card-norange', b.classList.contains('psa-cf-norange'));
+      rec.el.classList.toggle('psa-cf-card-norange', !hideBadge && b.classList.contains('psa-cf-norange'));
     }
   }
 
