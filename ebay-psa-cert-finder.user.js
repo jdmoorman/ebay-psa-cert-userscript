@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         eBay PSA Cert Finder
 // @namespace    https://github.com/jdmoorman/ebay-psa-cert-userscript
-// @version      0.7.2
+// @version      0.7.3
 // @description  Reads PSA cert numbers from listing photos on eBay search results and flags listings whose cert falls in your range.
 // @author       jdmoorman
 // @license      MIT
@@ -1737,6 +1737,14 @@
 
     fab.addEventListener('click', () => { panel.hidden = !panel.hidden; updatePanel(); });
     closeBtn.addEventListener('click', () => { panel.hidden = true; });
+    document.addEventListener('pointerdown', (e) => {
+      if (panel.hidden) return;
+      if (panel.contains(e.target) || fab.contains(e.target)) return;
+      panel.hidden = true;
+    }, true);
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && !panel.hidden) panel.hidden = true;
+    });
 
     const onRange = () => {
       settings.min = parseCert(minInput.value);
