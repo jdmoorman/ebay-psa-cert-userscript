@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         eBay PSA Cert Finder
 // @namespace    https://github.com/jdmoorman/ebay-psa-cert-userscript
-// @version      0.8.1
+// @version      0.9.0
 // @description  Reads PSA cert numbers from listing photos on eBay search results and flags listings whose cert falls in your range.
 // @author       jdmoorman
 // @license      MIT
@@ -77,6 +77,24 @@
       node.append(typeof c === 'string' || typeof c === 'number' ? document.createTextNode(String(c)) : c);
     }
     return node;
+  }
+
+  function svgEl(tag, attrs, ...children) {
+    const node = document.createElementNS('http://www.w3.org/2000/svg', tag);
+    if (attrs) {
+      for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, String(v));
+    }
+    for (const c of children) if (c) node.append(c);
+    return node;
+  }
+
+  function makeDollarIcon() {
+    return svgEl(
+      'svg',
+      { viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', 'stroke-width': '2.4', 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true' },
+      svgEl('path', { d: 'M12 2v20' }),
+      svgEl('path', { d: 'M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6' }),
+    );
   }
 
   // ---------------------------------------------------------------------------
@@ -1476,6 +1494,11 @@
     return m ? m[1] : null;
   }
 
+  function epidOfUrl(href) {
+    const m = (href || '').match(/[?&]epid=(\d{5,15})(?:[&#]|$)/i);
+    return m ? m[1] : null;
+  }
+
   function singleItemId(elNode, itemId) {
     const ids = new Set();
     for (const a of elNode.querySelectorAll('a[href*="/itm/"]')) {
@@ -1558,7 +1581,7 @@
     }));
     for (const a of document.querySelectorAll('a[href*="/itm/"]')) {
       const itemId = itemIdOf(a);
-      if (!itemId || a.closest('[aria-hidden="true"], #psa-cf-panel')) continue;
+      if (!itemId || a.closest('[aria-hidden="true"], #psa-cf-panel, #psa-cf-mkt-pop')) continue;
       if (IS_WATCHLIST && a.closest('.carousel__container, .carousel__list, [class*="merch"], [data-testid*="merch"]')) continue;
       const card = cardFor(a, itemId);
       if (!card || elToRec.has(card)) continue;
@@ -1566,6 +1589,7 @@
       const rec = {
         el: card,
         itemId,
+        epid: epidOfUrl(a.getAttribute('href')),
         title: (titleEl || a).textContent.trim(),
         view: 'idle',
         msg: '',
@@ -1790,6 +1814,43 @@
     white-space:normal;word-break:break-word;letter-spacing:.1px}
   .psa-cf-badge[hidden]{display:none!important}
   .psa-cf-badge a{color:inherit;text-decoration:underline;text-underline-offset:2px}
+  .psa-cf-mkt-btn{display:inline-flex;align-items:center;justify-content:center;vertical-align:middle;margin-left:5px;padding:0;
+    width:1.35em;height:1.35em;border-radius:999px;border:1px solid rgba(255,255,255,.45);background:rgba(255,255,255,.16);
+    color:inherit;cursor:pointer;line-height:1;flex-shrink:0;transition:background .12s ease,border-color .12s ease}
+  .psa-cf-mkt-btn:hover,.psa-cf-mkt-btn[aria-expanded="true"]{background:rgba(255,255,255,.32);border-color:rgba(255,255,255,.85)}
+  .psa-cf-mkt-btn svg{width:.85em;height:.85em;display:block}
+  #psa-cf-mkt-pop{position:fixed;z-index:2147483647;width:min(368px,calc(100vw - 24px));max-height:min(80vh,540px);overflow-y:auto;box-sizing:border-box;
+    background:#fff;color:#1f2328;border-radius:12px;border:1px solid #d0d7de;box-shadow:0 10px 30px rgba(0,0,0,.28);padding:12px 14px;
+    font:13px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif}
+  #psa-cf-mkt-pop[hidden]{display:none}
+  #psa-cf-mkt-pop .psa-cf-mkt-head{display:flex;align-items:flex-start;justify-content:space-between;gap:8px;margin-bottom:8px}
+  #psa-cf-mkt-pop .psa-cf-mkt-title{font-size:13.5px;font-weight:700;line-height:1.3;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+  #psa-cf-mkt-pop .psa-cf-mkt-close{border:0;background:transparent;color:#59636e;font-size:18px;line-height:1;padding:0 2px;cursor:pointer;flex-shrink:0}
+  #psa-cf-mkt-pop .psa-cf-mkt-close:hover{color:#1f2328}
+  #psa-cf-mkt-pop .psa-cf-mkt-meta{display:flex;flex-wrap:wrap;gap:6px;align-items:center;font-size:11.5px;color:#59636e;margin-bottom:9px}
+  #psa-cf-mkt-pop .psa-cf-mkt-chip{background:#eef2f6;color:#1f2328;font-weight:600;padding:2px 7px;border-radius:999px}
+  #psa-cf-mkt-pop .psa-cf-mkt-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;margin-bottom:9px}
+  #psa-cf-mkt-pop .psa-cf-mkt-cell{background:#f6f8fa;border:1px solid #d8dee4;border-radius:8px;padding:6px 5px;text-align:center}
+  #psa-cf-mkt-pop .psa-cf-mkt-cell.is-current{background:#eef6ff;border-color:#0969da}
+  #psa-cf-mkt-pop .psa-cf-mkt-grade{font-size:11px;font-weight:700;color:#59636e;margin-bottom:2px}
+  #psa-cf-mkt-pop .psa-cf-mkt-cell.is-current .psa-cf-mkt-grade{color:#0969da}
+  #psa-cf-mkt-pop .psa-cf-mkt-val{font-size:14px;font-weight:700;color:#1f2328;line-height:1.2}
+  #psa-cf-mkt-pop .psa-cf-mkt-sub{font-size:10.5px;color:#59636e;margin-top:2px;line-height:1.25}
+  #psa-cf-mkt-pop .psa-cf-mkt-others{display:flex;flex-wrap:wrap;gap:5px;margin-bottom:9px}
+  #psa-cf-mkt-pop .psa-cf-mkt-other{font-size:11px;background:#f6f8fa;border:1px solid #d8dee4;border-radius:6px;padding:2px 6px;color:#1f2328}
+  #psa-cf-mkt-pop .psa-cf-mkt-other.is-current{background:#eef6ff;border-color:#0969da;font-weight:600}
+  #psa-cf-mkt-pop .psa-cf-mkt-sec{font-size:11px;font-weight:700;color:#59636e;text-transform:uppercase;letter-spacing:.3px;margin:6px 0 4px}
+  #psa-cf-mkt-pop .psa-cf-mkt-comps{display:flex;flex-direction:column;gap:4px;margin-bottom:9px}
+  #psa-cf-mkt-pop .psa-cf-mkt-comp{display:flex;justify-content:space-between;align-items:baseline;gap:8px;font-size:12px;padding:3px 0;border-bottom:1px solid #eef1f4}
+  #psa-cf-mkt-pop .psa-cf-mkt-comp:last-child{border-bottom:0}
+  #psa-cf-mkt-pop .psa-cf-mkt-comp a{color:#0969da;text-decoration:none;font-weight:600;white-space:nowrap}
+  #psa-cf-mkt-pop .psa-cf-mkt-comp a:hover{text-decoration:underline}
+  #psa-cf-mkt-pop .psa-cf-mkt-comp-meta{color:#59636e;font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  #psa-cf-mkt-pop .psa-cf-mkt-msg{font-size:12.5px;color:#59636e;padding:6px 0 8px}
+  #psa-cf-mkt-pop .psa-cf-mkt-foot{display:flex;gap:6px;flex-wrap:wrap;padding-top:8px;border-top:1px solid #eef1f4}
+  #psa-cf-mkt-pop .psa-cf-mkt-link{display:inline-flex;align-items:center;gap:4px;font-size:12px;font-weight:600;padding:5px 9px;border-radius:6px;
+    border:1px solid #d0d7de;background:#f6f8fa;color:#1f2328;text-decoration:none;cursor:pointer}
+  #psa-cf-mkt-pop .psa-cf-mkt-link:hover{background:#eaeef2}
   .psa-cf-badge.psa-cf-match{background:#1a7f37}
   .psa-cf-badge.psa-cf-nomatch{background:rgba(90,90,90,.7)}
   .psa-cf-badge.psa-cf-norange{background:#0969da}
@@ -1846,7 +1907,7 @@
     badge.className = 'psa-cf-badge';
     badge.addEventListener('click', (e) => {
       e.stopPropagation();
-      if (e.target.closest('a')) return; // cert link opens psacard.com in a new tab
+      if (e.target.closest('a, .psa-cf-mkt-btn')) return; // cert link or market-insights button handles its own click
       e.preventDefault();
       const entry = cache[rec.itemId];
       if (rec.view === 'result' && entry && !entry.c.length && !entry.d && !inflight.has(rec.itemId)) {
@@ -1878,6 +1939,429 @@
         rel: 'noopener noreferrer',
       }, safeCert));
     });
+  }
+
+  // ---------------------------------------------------------------------------
+  // On-click Market Insights (eBay /wcs/get-market-data + /wcs/get-multi-grader-pop-report)
+  // ---------------------------------------------------------------------------
+  const marketCache = new Map(); // itemId -> { market, pop, authRequired, error }
+  let marketPop = null;
+  let marketAnchorBtn = null;
+  let marketActiveId = null;
+
+  function shortGraderName(name, id) {
+    if (id === '275010' || /\bPSA\b|Professional\s+Sports\s+Authenticator/i.test(name || '')) return 'PSA';
+    if (id === '275015' || /\bCGC\b|Certified\s+Guaranty\s+Company/i.test(name || '')) return 'CGC';
+    if (id === '275013' || /\bBGS\b|Beckett/i.test(name || '')) return 'BGS';
+    if (id === '275012' || /\bSGC\b|Sportscard\s+Guaranty/i.test(name || '')) return 'SGC';
+    if (/\bTAG\b|Technical\s+Authentication/i.test(name || '')) return 'TAG';
+    if (/\bACE\b/i.test(name || '')) return 'ACE';
+    return (name || '').replace(/\s*\([^)]*\)/g, '').trim() || 'Graded';
+  }
+
+  function fmtMoney(amount, currency = 'USD') {
+    const n = Number(amount);
+    if (!Number.isFinite(n) || n <= 0) return '—';
+    const cur = String(currency || 'USD').toUpperCase();
+    const rounded = Math.round(n);
+    try {
+      return new Intl.NumberFormat('en-US', {
+        style: 'currency',
+        currency: cur,
+        currencyDisplay: 'narrowSymbol',
+        minimumFractionDigits: 0,
+        maximumFractionDigits: 0,
+      }).format(rounded);
+    } catch {
+      return `$${rounded.toLocaleString('en-US')}`;
+    }
+  }
+
+  function fmtSoldDate(iso) {
+    if (!iso) return '';
+    const m = String(iso).match(/^(\d{4})-(\d{2})-(\d{2})/);
+    const dt = m ? new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]))) : new Date(iso);
+    if (Number.isNaN(dt.getTime())) return String(iso);
+    return dt.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' });
+  }
+
+  function cleanCardQuery(rawTitle, grader, grade) {
+    let q = String(rawTitle || '')
+      .replace(/\b(?:PSA|CGC|BGS|SGC|TAG|ACE)\s*(?:10|[1-9](?:\.5)?)\b/gi, ' ')
+      .replace(/\b(?:GEM\s*MINT|MINT|NM-?MT|EX-?MT|POP\s*\d+|CERT\s*#?\s*[A-Z]?\d+|ENGLISH|CARD|TCG|POK[EÉ]MON\s+TCG)\b/gi, ' ')
+      .replace(/[^\w\s/-]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (grader && grade) q = `${q} ${grader} ${grade}`.trim();
+    return q || String(rawTitle || '').trim();
+  }
+
+  function parseMarketPayload(json) {
+    const listing = json && json.data && json.data.listingV2ById && json.data.listingV2ById.listing;
+    if (!listing) return null;
+    const item0 = Array.isArray(listing.items) ? listing.items[0] : null;
+    const epid = (listing.sellerProduct && listing.sellerProduct.epid && listing.sellerProduct.epid.id)
+      || (item0 && item0.autoTagProduct && item0.autoTagProduct.id)
+      || null;
+    const categoryId = (listing.category && listing.category.primaryCategory && listing.category.primaryCategory.id) || '183454';
+    const conditionId = (listing.itemCondition && listing.itemCondition.id) || '2750';
+    const title = (listing.sellerProduct && listing.sellerProduct.title) || '';
+
+    let ownGrader = null;
+    let ownGrade = null;
+    const descs = (listing.itemCondition && listing.itemCondition.itemConditionDescriptors) || [];
+    for (const d of descs) {
+      const cid = d && d.conditionDescriptor && d.conditionDescriptor.id;
+      const val = Array.isArray(d && d.conditionDescriptorValues) ? d.conditionDescriptorValues[0] : null;
+      if (!val) continue;
+      if (cid === '27501') ownGrader = shortGraderName(val.displayName, val.id);
+      if (cid === '27502') ownGrade = String(val.displayName || '').trim();
+    }
+
+    const tc = item0 && item0.itemCollectiblePriceGuidance && item0.itemCollectiblePriceGuidance.tradingCardsOnViewItem;
+    const extractGuidance = (pg) => {
+      if (!pg) return null;
+      const rec = pg.recommendations || {};
+      const sug = (rec.fixedPrice && rec.fixedPrice.suggestedPrice && rec.fixedPrice.suggestedPrice.original)
+        || (rec.auction && rec.auction.suggestedPrice && rec.auction.suggestedPrice.original)
+        || null;
+      const rng = rec.soldPriceRange || {};
+      const min = rng.minPrice && rng.minPrice.original;
+      const max = rng.maxPrice && rng.maxPrice.original;
+      const meta = pg.meta || {};
+      const count = Number(meta.totalTransactions || meta.totalUnitSold || 0);
+      if (!sug && !count) return null;
+      return {
+        amount: sug ? Number(sug.amount) : null,
+        currency: (sug && sug.currency) || (min && min.currency) || 'USD',
+        min: min ? Number(min.amount) : null,
+        max: max ? Number(max.amount) : null,
+        count,
+        windowDays: Number(meta.dateWindowAppliedInDays || 90),
+      };
+    };
+
+    const ownPg = tc && tc.priceGuidance;
+    const ownGuidance = extractGuidance(ownPg);
+    const recentSales = ((ownPg && ownPg.listings) || [])
+      .map((row) => {
+        const pp = row.proofPoint || {};
+        const p = row.price && row.price.original;
+        const sh = row.shippingCost && row.shippingCost.original;
+        return {
+          listingId: pp.listingId || null,
+          title: pp.title || '',
+          soldDate: row.soldDate || '',
+          price: p ? Number(p.amount) : null,
+          currency: (p && p.currency) || 'USD',
+          shipping: sh ? Number(sh.amount) : 0,
+          format: pp.listingFormat || '',
+          bestOffer: !!pp.bestOffer,
+          bidCount: Number(pp.bidCount || 0),
+        };
+      })
+      .filter((s) => s.price != null || s.soldDate)
+      .sort((a, b) => String(b.soldDate).localeCompare(String(a.soldDate)));
+
+    const raw = extractGuidance(tc && tc.priceGuidanceByUngradedCondition);
+    const byGrader = ((tc && tc.priceGuidanceByGradingCompany) || []).map((g) => ({
+      grader: shortGraderName(g.grader && g.grader.displayName, g.grader && g.grader.id),
+      grades: (g.grades || [])
+        .map((gr) => {
+          const stats = extractGuidance(gr.priceGuidance);
+          if (!stats) return null;
+          return { grade: String((gr.grade && gr.grade.displayName) || '').trim(), ...stats };
+        })
+        .filter(Boolean),
+    })).filter((g) => g.grades.length);
+
+    return { epid, categoryId, conditionId, title, ownGrader, ownGrade, ownGuidance, recentSales, raw, byGrader };
+  }
+
+  function parsePopPayload(json) {
+    const entry = json && Array.isArray(json.input) ? json.input[0] : null;
+    if (!entry) return null;
+    const specTitle = (entry.specificationProperty && entry.specificationProperty.description) || '';
+    const psa = (entry.populationReports || []).find((r) => r && r.professionalGrader === 'PSA');
+    if (!psa) return specTitle ? { specTitle, byGrade: null, total: null, updatedAt: null } : null;
+    const d = psa.populationReportDetail || {};
+    const byGrade = {
+      10: d.grade10, 9: d.grade9, 8: d.grade8, 7: d.grade7, 6: d.grade6,
+      5: d.grade5, 4: d.grade4, 3: d.grade3, 2: d.grade2, 1.5: d.grade1pt5, 1: d.grade1, Auth: d.auth,
+    };
+    const total = psa.certifiedTradingCardPopulationStatistics && psa.certifiedTradingCardPopulationStatistics.populationOfAllGrades;
+    return { specTitle, byGrade, total: typeof total === 'number' ? total : null, updatedAt: psa.lastUpdatedAt || null };
+  }
+
+  async function fetchJsonSameOrigin(url) {
+    const res = await fetchWithTimeout(url, { credentials: 'include', headers: { accept: 'application/json' } }, ITEM_TIMEOUT_MS);
+    if (res.status === 401 || res.status === 403 || /signin\.ebay\./i.test(res.url || '')) {
+      return { authRequired: true };
+    }
+    if (!res.ok) throw httpError(res.status, url);
+    const ct = (res.headers && res.headers.get('content-type')) || '';
+    if (!ct.includes('json')) {
+      const txt = await res.text();
+      if (/signin|Sign in to your account/i.test(txt)) return { authRequired: true };
+      try { return { json: JSON.parse(txt) }; } catch { return { authRequired: true }; }
+    }
+    return { json: await res.json() };
+  }
+
+  async function loadMarketData(itemId, knownEpid, onUpdate) {
+    const cached = marketCache.get(itemId);
+    if (cached && cached.done) return cached;
+    const state = { done: false, market: null, pop: null, authRequired: false, error: null };
+    marketCache.set(itemId, state);
+
+    const fetchPop = async (epid, catId = '183454', condId = '2750') => {
+      if (!epid) return;
+      try {
+        const popUrl = `https://www.ebay.com/wcs/get-multi-grader-pop-report?epid=${encodeURIComponent(epid)}&categoryId=${encodeURIComponent(catId)}&marketplaceId=EBAY-US&conditionId=${encodeURIComponent(condId)}`;
+        const r = await fetchJsonSameOrigin(popUrl);
+        if (r.json) {
+          state.pop = parsePopPayload(r.json);
+          if (onUpdate) onUpdate(state);
+        }
+      } catch (e) {
+        log('pop report fetch failed', itemId, e);
+      }
+    };
+
+    try {
+      const mktUrl = `https://www.ebay.com/wcs/get-market-data/listing-id?listingid=${encodeURIComponent(itemId)}`;
+      const popPromise = knownEpid ? fetchPop(knownEpid) : null;
+      const mktRes = await fetchJsonSameOrigin(mktUrl);
+      if (mktRes.authRequired) {
+        state.authRequired = true;
+      } else {
+        state.market = parseMarketPayload(mktRes.json);
+      }
+      if (onUpdate) onUpdate(state);
+      const discoveredEpid = state.market && state.market.epid;
+      if (!popPromise && discoveredEpid) {
+        await fetchPop(discoveredEpid, state.market.categoryId, state.market.conditionId);
+      } else if (popPromise) {
+        await popPromise;
+      }
+    } catch (e) {
+      warn('market insights fetch failed', itemId, e);
+      state.error = (e && e.message) || 'Failed to load market insights';
+      marketCache.delete(itemId); // allow retrying transient failures
+    } finally {
+      state.done = !state.error;
+      if (onUpdate) onUpdate(state);
+    }
+    return state;
+  }
+
+  function ensureMarketPopover() {
+    if (marketPop && marketPop.isConnected) return marketPop;
+    marketPop = el('div', { id: 'psa-cf-mkt-pop', hidden: true, role: 'dialog', 'aria-label': 'Card market insights' });
+    document.body.appendChild(marketPop);
+    document.addEventListener('pointerdown', (e) => {
+      if (!marketPop || marketPop.hidden) return;
+      if (marketPop.contains(e.target) || (e.target && e.target.closest && e.target.closest('.psa-cf-mkt-btn'))) return;
+      closeMarketPopover();
+    }, true);
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && marketPop && !marketPop.hidden) closeMarketPopover();
+    });
+    window.addEventListener('resize', () => { if (marketPop && !marketPop.hidden) positionMarketPopover(); }, { passive: true });
+    return marketPop;
+  }
+
+  function closeMarketPopover() {
+    if (marketAnchorBtn) marketAnchorBtn.setAttribute('aria-expanded', 'false');
+    marketAnchorBtn = null;
+    marketActiveId = null;
+    if (marketPop) marketPop.hidden = true;
+  }
+
+  function positionMarketPopover() {
+    if (!marketPop || marketPop.hidden || !marketAnchorBtn || !marketAnchorBtn.isConnected) return;
+    const rect = marketAnchorBtn.getBoundingClientRect();
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const pad = 12;
+    const pw = marketPop.offsetWidth || 360;
+    const ph = marketPop.offsetHeight || 240;
+    let left = rect.left;
+    if (left + pw > vw - pad) left = vw - pad - pw;
+    if (left < pad) left = pad;
+    let top = rect.bottom + 6;
+    if (top + ph > vh - pad && rect.top - 6 - ph >= pad) {
+      top = rect.top - 6 - ph;
+    } else if (top + ph > vh - pad) {
+      top = Math.max(pad, vh - pad - ph);
+    }
+    marketPop.style.left = `${Math.round(left)}px`;
+    marketPop.style.top = `${Math.round(top)}px`;
+  }
+
+  function renderMarketPopover(ctx, state) {
+    const pop = ensureMarketPopover();
+    const mkt = state && state.market;
+    const popData = state && state.pop;
+    const displayTitle = (mkt && mkt.title) || (popData && popData.specTitle) || ctx.title || `Listing #${ctx.itemId}`;
+    const graderLabel = (mkt && mkt.ownGrader) || ctx.grader || null;
+    const gradeLabel = (mkt && mkt.ownGrade) || null;
+    const closeBtn = el('button', { type: 'button', className: 'psa-cf-mkt-close', 'aria-label': 'Close market insights' }, '×');
+    closeBtn.addEventListener('click', (e) => { e.stopPropagation(); closeMarketPopover(); });
+
+    const body = [
+      el('div', { className: 'psa-cf-mkt-head' }, el('div', { className: 'psa-cf-mkt-title' }, displayTitle), closeBtn),
+    ];
+
+    if (!state || (!state.done && !mkt && !state.authRequired && !state.error)) {
+      body.push(el('div', { className: 'psa-cf-mkt-msg' }, 'Loading eBay market data…'));
+    } else if (state.authRequired) {
+      body.push(el('div', { className: 'psa-cf-mkt-msg' }, 'Sign in to eBay to view Price Guide values and recent comps.'));
+    } else if (state.error) {
+      body.push(el('div', { className: 'psa-cf-mkt-msg' }, `Couldn't load market data (${state.error}).`));
+    } else {
+      const metaParts = [];
+      if (graderLabel) metaParts.push(el('span', { className: 'psa-cf-mkt-chip' }, gradeLabel ? `${graderLabel} ${gradeLabel}` : graderLabel));
+      if (popData && popData.total != null) metaParts.push(el('span', null, `Total PSA Pop: ${popData.total.toLocaleString('en-US')}`));
+      const windowDays = (mkt && mkt.ownGuidance && mkt.ownGuidance.windowDays) || 90;
+      metaParts.push(el('span', null, `${windowDays}d eBay sales`));
+      body.push(el('div', { className: 'psa-cf-mkt-meta' }, ...metaParts));
+
+      const hasAnyPrices = !!(mkt && (mkt.ownGuidance || (mkt.byGrader && mkt.byGrader.length) || (mkt.recentSales && mkt.recentSales.length)));
+      if (!hasAnyPrices) {
+        body.push(el('div', { className: 'psa-cf-mkt-msg' }, 'No eBay Price Guide sales data found for this listing in the last 90 days.'));
+      } else {
+        // 1. PSA 10 / 9 / 8 grid
+        const psaGroup = (mkt.byGrader || []).find((g) => g.grader === 'PSA');
+        const psaMap = new Map((psaGroup ? psaGroup.grades : []).map((g) => [g.grade, g]));
+        const gridCells = ['10', '9', '8'].map((gr) => {
+          const d = psaMap.get(gr);
+          const popCount = popData && popData.byGrade && typeof popData.byGrade[gr] === 'number' ? popData.byGrade[gr] : null;
+          const isCur = graderLabel === 'PSA' && gradeLabel === gr;
+          const subs = [];
+          if (d) {
+            if (d.min != null && d.max != null && d.min !== d.max) {
+              subs.push(`${fmtMoney(d.min, d.currency)}–${fmtMoney(d.max, d.currency)}`);
+            }
+            subs.push(`${d.count} sold`);
+          }
+          if (popCount != null) subs.push(`Pop ${popCount.toLocaleString('en-US')}`);
+          return el(
+            'div',
+            { className: `psa-cf-mkt-cell${isCur ? ' is-current' : ''}` },
+            el('div', { className: 'psa-cf-mkt-grade' }, `PSA ${gr}`),
+            el('div', { className: 'psa-cf-mkt-val' }, d ? fmtMoney(d.amount, d.currency) : '—'),
+            subs.length ? el('div', { className: 'psa-cf-mkt-sub' }, subs.join(' · ')) : null,
+          );
+        });
+        body.push(el('div', { className: 'psa-cf-mkt-grid' }, ...gridCells));
+
+        // 2. Other grades/graders strip (e.g. CGC 9/8.5, PSA 7, BGS 9)
+        const others = [];
+        for (const grp of mkt.byGrader || []) {
+          for (const gr of grp.grades) {
+            if (grp.grader === 'PSA' && (gr.grade === '10' || gr.grade === '9' || gr.grade === '8')) continue;
+            const isCur = graderLabel === grp.grader && gradeLabel === gr.grade;
+            others.push({ label: `${grp.grader} ${gr.grade}`, val: fmtMoney(gr.amount, gr.currency), count: gr.count, isCur });
+          }
+        }
+        if (others.length) {
+          others.sort((a, b) => Number(b.isCur) - Number(a.isCur));
+          body.push(el(
+            'div',
+            { className: 'psa-cf-mkt-others' },
+            ...others.slice(0, 6).map((o) => el(
+              'span',
+              { className: `psa-cf-mkt-other${o.isCur ? ' is-current' : ''}` },
+              `${o.label}: ${o.val} (${o.count})`,
+            )),
+          ));
+        }
+
+        // 3. Recent sales list (up to 5)
+        if (mkt.recentSales && mkt.recentSales.length) {
+          body.push(el('div', { className: 'psa-cf-mkt-sec' }, `Recent sales${graderLabel && gradeLabel ? ` · ${graderLabel} ${gradeLabel}` : ''}`));
+          const compRows = mkt.recentSales.slice(0, 5).map((s) => {
+            const dt = fmtSoldDate(s.soldDate);
+            const fmtTxt = s.format === 'AUCTION'
+              ? (s.bidCount ? `Auction (${s.bidCount}b)` : 'Auction')
+              : s.bestOffer ? 'Best Offer' : 'Buy It Now';
+            const total = s.price != null ? s.price + (s.shipping > 0 ? s.shipping : 0) : null;
+            const totalTxt = fmtMoney(total, s.currency);
+            const right = s.listingId
+              ? el('a', { href: `https://www.ebay.com/itm/${s.listingId}`, target: '_blank', rel: 'noopener noreferrer' }, totalTxt)
+              : el('strong', null, totalTxt);
+            return el(
+              'div',
+              { className: 'psa-cf-mkt-comp' },
+              el('span', { className: 'psa-cf-mkt-comp-meta' }, `${dt || 'Sold'} · ${fmtTxt}`),
+              right,
+            );
+          });
+          body.push(el('div', { className: 'psa-cf-mkt-comps' }, ...compRows));
+        } else if (graderLabel && gradeLabel) {
+          body.push(el('div', { className: 'psa-cf-mkt-msg' }, `No ${graderLabel} ${gradeLabel} sales in the last ${windowDays} days.`));
+        }
+      }
+    }
+
+    // Footer action: Card Ladder (copies clean search query to clipboard)
+    const clQuery = cleanCardQuery((popData && popData.specTitle) || displayTitle, graderLabel, gradeLabel);
+    const clBtn = el('button', { type: 'button', className: 'psa-cf-mkt-link', title: `Opens Card Ladder and copies "${clQuery}"` }, 'Card Ladder ↗');
+    clBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(clQuery).catch(() => {});
+        clBtn.textContent = 'Copied query · Opening…';
+        setTimeout(() => { clBtn.textContent = 'Card Ladder ↗'; }, 1800);
+      }
+      window.open('https://app.cardladder.com/sales-history', '_blank', 'noopener,noreferrer');
+    });
+    body.push(el('div', { className: 'psa-cf-mkt-foot' }, clBtn));
+
+    pop.replaceChildren(...body);
+    positionMarketPopover();
+  }
+
+  function makeMarketButton(ctx) {
+    const isOpen = marketActiveId === ctx.itemId && marketPop && !marketPop.hidden;
+    const btn = el(
+      'button',
+      {
+        type: 'button',
+        className: 'psa-cf-mkt-btn',
+        title: 'View PSA 10/9/8 values, last sold & pop',
+        'aria-label': 'View PSA 10/9/8 values, last sold & pop',
+        'aria-expanded': String(isOpen),
+      },
+      makeDollarIcon(),
+    );
+    if (isOpen) marketAnchorBtn = btn;
+    btn.addEventListener('pointerdown', (e) => e.stopPropagation());
+    btn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const pop = ensureMarketPopover();
+      if (marketActiveId === ctx.itemId && !pop.hidden) {
+        closeMarketPopover();
+        return;
+      }
+      if (marketAnchorBtn && marketAnchorBtn !== btn) marketAnchorBtn.setAttribute('aria-expanded', 'false');
+      marketAnchorBtn = btn;
+      marketActiveId = ctx.itemId;
+      btn.setAttribute('aria-expanded', 'true');
+      pop.hidden = false;
+      const existing = marketCache.get(ctx.itemId);
+      renderMarketPopover(ctx, existing || null);
+      if (!existing || !existing.done) {
+        loadMarketData(ctx.itemId, ctx.epid || null, (st) => {
+          if (marketActiveId === ctx.itemId && marketPop && !marketPop.hidden) {
+            renderMarketPopover(ctx, st);
+          }
+        });
+      }
+    });
+    return btn;
   }
 
   function render(rec) {
@@ -1968,6 +2452,21 @@
           nodes.push(status.deepPaused ? 'No cert in photo (listing checks paused)' : 'No cert in photo · tap to check listing');
         }
       }
+    }
+    const canShowMkt = !hideBadge && rec.itemId && (
+      (entry && entry.c.length > 0)
+      || rec.view === 'result'
+      || (excl && excl !== 'Off')
+      || !!lang
+      || (!IS_WATCHLIST && settings.dimViewed && !!viewed[rec.itemId])
+    );
+    if (canShowMkt) {
+      nodes.push(makeMarketButton({
+        itemId: rec.itemId,
+        epid: rec.epid || null,
+        title: rec.title,
+        grader: entry && entry.c.length ? entryGrader : null,
+      }));
     }
     b.className = cls ? `psa-cf-badge ${cls}` : 'psa-cf-badge';
     b.title = title;
@@ -2156,7 +2655,7 @@
   // Observers & boot
   // ---------------------------------------------------------------------------
   function isOurNode(n) {
-    return n && n.nodeType === 1 && (n.matches('.psa-cf-badge, #psa-cf-panel, #psa-cf-fab') || !!n.closest('.psa-cf-badge, #psa-cf-panel, #psa-cf-fab'));
+    return n && n.nodeType === 1 && (n.matches('.psa-cf-badge, #psa-cf-panel, #psa-cf-fab, #psa-cf-mkt-pop') || !!n.closest('.psa-cf-badge, #psa-cf-panel, #psa-cf-fab, #psa-cf-mkt-pop'));
   }
 
   function isOwnMutation(m) {
@@ -2207,6 +2706,7 @@
       moved = false;
       toggledByHold = false;
       if (e.touches.length !== 1) return;
+      if (e.target && e.target.closest && e.target.closest('.psa-cf-mkt-btn, #psa-cf-mkt-pop')) return;
       const card = e.target && e.target.closest && e.target.closest('.psa-cf-card-nomatch');
       if (revealed && revealed !== card) clearRevealed();
       if (!card) return;
@@ -2243,7 +2743,7 @@
     const onNav = (e) => {
       if (e.type === 'auxclick' && e.button !== 1) return;
       const a = e.target && e.target.closest && e.target.closest('a[href*="/itm/"]');
-      if (!a || a.closest('.psa-cf-badge, #psa-cf-panel')) return;
+      if (!a || a.closest('.psa-cf-badge, #psa-cf-panel, #psa-cf-mkt-pop')) return;
       const id = itemIdOf(a);
       if (id) markViewed(id);
     };
@@ -2398,6 +2898,14 @@
         nodes.push('No cert found');
         title = 'No readable barcode/QR in the photos and no cert number in the listing details.';
       }
+      if (state === 'result') {
+        nodes.push(makeMarketButton({
+          itemId,
+          epid: epidOfUrl(location.href),
+          title: pageTitle,
+          grader: entry && entry.c.length ? (entry.g || 'PSA') : (specGrader && specGrader.known) || hint || null,
+        }));
+      }
       badge.className = cls ? `psa-cf-badge ${cls}` : 'psa-cf-badge';
       badge.title = title;
       badge.replaceChildren(...nodes.map((n) => (typeof n === 'string' ? document.createTextNode(n) : n)));
@@ -2467,7 +2975,7 @@
 
     badge.addEventListener('click', (e) => {
       e.stopPropagation();
-      if (e.target.closest('a')) return;
+      if (e.target.closest('a, .psa-cf-mkt-btn')) return;
       e.preventDefault();
       if (itemState === 'error') runScan();
     });
