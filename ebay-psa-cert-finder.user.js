@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         eBay PSA Cert Finder
 // @namespace    https://github.com/jdmoorman/ebay-psa-cert-userscript
-// @version      0.7.0
+// @version      0.7.1
 // @description  Reads PSA cert numbers from listing photos on eBay search results and flags listings whose cert falls in your range.
 // @author       jdmoorman
 // @license      MIT
@@ -737,44 +737,81 @@
     const full = { x: 0, y: 0, w: W, h: H };
     const extract = (texts) => [...new Set(texts.map((t) => parseBarcode(t, { PSA: true })).filter(Boolean).map((r) => r.cert))];
 
-    for (const [region, scale, sharp] of [[top, 1, false], [top, 1.5, true], [top, 1.25, true]]) {
-      const certs = extract(await dec.read(grab(src, region, scale, sharp)));
+    // 1. Fast native-scale top-40% passes (4-9ms each; resolves ~84% of all slabs before any upscaling).
+    const topColor = grab(src, top, 1, false);
+    for (const imgData of [topColor, redChannel(topColor), unsharp1D(topColor, 1.5, true)]) {
+      const certs = extract(await dec.read(imgData));
       if (certs.length) return certs;
       await sleep(0); // let the page breathe between attempts
     }
 
-    // Red channel erases the bright red PSA border to white, restoring tight left quiet zones (especially on 8-digit ITF slabs).
-    const topColor = grab(src, top, 1, false);
-    for (const imgData of [redChannel(topColor), unsharp1D(topColor, 1.5, true), unsharp1D(topColor, 3, true)]) {
-      const certs = extract(await dec.read(imgData));
-      if (certs.length) return certs;
-      await sleep(0);
-    }
-
-    // Only pay for label segmentation when the top-40% crops didn't decode.
+    // 2. Red-border label crop (fast ~8ms at 1x, then 2x Lanczos reused for 1D unsharp).
+    //    If no red front border is found (e.g. back-of-slab photo), try a fast ~5ms native QR pass on top-right first.
+    const topRight = { x: Math.round(W * 0.38), y: 0, w: W - Math.round(W * 0.38), h: Math.round(H * 0.45) };
+    const qrOpts = { formats: ['QRCode'], tryRotate: true, tryInvert: true, tryDownscale: true };
     const label = findLabel(src, W, H);
     if (label) {
-      for (const [scale, sharp] of [[1, false], [2, true], [2.5, true]]) {
-        const imgData = grab(src, label, scale, sharp);
+      const label1x = grab(src, label, 1, false);
+      for (const extra of [undefined, { binarizer: 'FixedThreshold' }]) {
+        const certs = extract(await dec.read(label1x, extra));
+        if (certs.length) return certs;
+      }
+      await sleep(0);
+
+      const label2x = grab(src, label, 2, true);
+      for (const imgData of [label2x, unsharp1D(label2x, 1.5)]) {
         for (const extra of [undefined, { binarizer: 'FixedThreshold' }]) {
           const certs = extract(await dec.read(imgData, extra));
           if (certs.length) return certs;
         }
         await sleep(0);
       }
-      // Restore 1px-wide gaps in low-res or tightly packed 1D barcodes (e.g. 9-digit certs ~1.2 px/module).
-      for (const [scale, amt] of [[2, 1.5], [3, 3]]) {
-        const sharpData = unsharp1D(grab(src, label, scale, true), amt);
-        for (const extra of [undefined, { binarizer: 'FixedThreshold' }]) {
-          const certs = extract(await dec.read(sharpData, extra));
+    } else {
+      const qr1x = grab(src, topRight, 1, false);
+      for (const binarizer of ['LocalAverage', 'GlobalHistogram']) {
+        const certs = extract(await dec.read(qr1x, { ...qrOpts, binarizer }));
+        if (certs.length) return certs;
+      }
+      await sleep(0);
+    }
+
+    // 3. Medium-cost top-40% fallbacks (only reached by ~9% of listings).
+    {
+      const certs = extract(await dec.read(unsharp1D(topColor, 3, true)));
+      if (certs.length) return certs;
+      await sleep(0);
+    }
+    for (const scale of [1.5, 1.25]) {
+      const certs = extract(await dec.read(grab(src, top, scale, true)));
+      if (certs.length) return certs;
+      await sleep(0);
+    }
+
+    // 4. Heavy specialist fallbacks (tight 9-digit front barcodes, or small/soft back-of-slab QRs).
+    if (label) {
+      const sharp3x = unsharp1D(grab(src, label, 3, true), 3);
+      for (const extra of [undefined, { binarizer: 'FixedThreshold' }]) {
+        const certs = extract(await dec.read(sharp3x, extra));
+        if (certs.length) return certs;
+      }
+      await sleep(0);
+    } else {
+      const qr2x = grab(src, topRight, 2, true);
+      for (const imgData of [qr2x, unsharp(qr2x, 1.5)]) {
+        for (const binarizer of ['LocalAverage', 'GlobalHistogram']) {
+          const certs = extract(await dec.read(imgData, { ...qrOpts, binarizer }));
           if (certs.length) return certs;
         }
         await sleep(0);
       }
     }
 
+    // 5. Full-frame rotated fallback (handles sideways slabs and QRs anywhere in the frame).
     const fullData = grab(src, full, 1.5, false);
-    for (const extra of [{ tryRotate: true }, { tryRotate: true, binarizer: 'FixedThreshold' }]) {
+    for (const extra of [
+      { tryRotate: true, tryDownscale: true, tryInvert: true },
+      { tryRotate: true, tryDownscale: true, binarizer: 'FixedThreshold' },
+    ]) {
       const certs = extract(await dec.read(fullData, extra));
       if (certs.length) return certs;
     }
@@ -821,11 +858,30 @@
     return /security measure|pardon our interruption|access denied|verify/i.test(title);
   }
 
-  const EXCLUDED_ITEM_SECTIONS = 'script, style, noscript, .similar-items, [class*="merch"], [data-testid*="merch"], [class*="recommendations"]';
+  const ITEM_SPECIFICS_SEL = [
+    '[data-testid="ux-layout-section-evo"]',
+    '.ux-layout-section--features',
+    '.ux-layout-section-evo__item',
+    '[data-testid*="item-specifics"]',
+    '[class*="item-specifics"]',
+    '#viTabs_0_is',
+    '.ux-labels-values',
+  ].join(',');
 
-  function extractVisibleText(doc) {
-    const root = doc.body || doc.documentElement;
+  const ITEM_OWN_TEXT_SEL = [
+    'h1.x-item-title__mainTitle',
+    '.x-item-title',
+    '[data-testid="d-item-description"]',
+    '.d-item-description',
+    '.x-item-description',
+    '#desc_div',
+  ].join(',');
+
+  const EXCLUDED_ITEM_SECTIONS = 'script, style, noscript, a[href*="/itm/"], .similar-items, [class*="merch"], [data-testid*="merch"], [class*="recommendations"], [class*="feedback"], [data-testid*="feedback"], [class*="fdbk"]';
+
+  function extractVisibleText(root) {
     if (!root) return '';
+    const doc = root.ownerDocument || root;
     const parts = [];
     const walker = doc.createTreeWalker(root, NodeFilter.SHOW_TEXT);
     let node;
@@ -839,9 +895,15 @@
   }
 
   function certsFromItemDoc(doc, html = null, allowed = settings.graders) {
-    const found = certsFromLabelledText(extractVisibleText(doc), allowed);
-    if (found.c.length) return found;
-    // Item specifics are sometimes only present as JSON inside <script>.
+    // 1. Structured Item Specifics only (avoids leaking certs from seller feedback or recommended carousels).
+    const specNodes = [...doc.querySelectorAll(ITEM_SPECIFICS_SEL)];
+    if (specNodes.length) {
+      const specText = specNodes.map(extractVisibleText).join(' ');
+      const fromSpecs = certsFromLabelledText(specText, allowed);
+      if (fromSpecs.c.length) return fromSpecs;
+    }
+
+    // 2. Item specifics JSON inside <script> (sometimes absent from initial SSR markup).
     const jsonSources = html != null
       ? [html]
       : [...doc.querySelectorAll('script')].map((s) => s.textContent || '').filter((t) => t.includes('Certification Number'));
@@ -862,6 +924,14 @@
         }
       }
       if (certs.size) return { g: 'TAG', c: [...certs] };
+    }
+
+    // 3. Fallback: listing's own title + seller description only (never feedback or merch widgets).
+    const ownNodes = [...doc.querySelectorAll(ITEM_OWN_TEXT_SEL)];
+    if (ownNodes.length) {
+      const ownText = ownNodes.map(extractVisibleText).join(' ');
+      const fromOwn = certsFromLabelledText(ownText, allowed);
+      if (fromOwn.c.length) return fromOwn;
     }
     return { g: null, c: [] };
   }
