@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         eBay PSA Cert Finder
 // @namespace    https://github.com/jdmoorman/ebay-psa-cert-userscript
-// @version      0.4.0
+// @version      0.4.1
 // @description  Reads PSA cert numbers from listing photos on eBay search results and flags listings whose cert falls in your range.
 // @author       jdmoorman
 // @license      MIT
@@ -90,7 +90,7 @@
       id: 'TAG',
       label: 'TAG',
       defaultOn: false,
-      titleRe: /\bTAG(?!\s+TEAM\b)\s*(?:10|[1-9](?:\.5)?|GEM|MINT|PRISTINE|GRADED|SLAB)\b/i,
+      titleRe: /\bTAG(?!\s+TEAM\b)(?:\s+POK[EÉ]MON)?\s*(?:10|[1-9](?:\.5)?|GEM|MINT|PRISTINE|GRADED|SLAB)\b/i,
       certUrl: (c) => `https://my.taggrading.com/card/${c}`,
     },
   ];
@@ -589,24 +589,93 @@
     return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
   }
 
+  const INV_GAMMA_LUTS = new Map();
+  function invGamma(imgData, exp) {
+    let lut = INV_GAMMA_LUTS.get(exp);
+    if (!lut) {
+      lut = new Uint8Array(256);
+      for (let i = 0; i < 256; i++) lut[i] = Math.round((1 - (i / 255) ** exp) * 255);
+      INV_GAMMA_LUTS.set(exp, lut);
+    }
+    const src = imgData.data;
+    const out = new ImageData(imgData.width, imgData.height);
+    const dst = out.data;
+    for (let i = 0; i < src.length; i += 4) {
+      const luma = (src[i] * 77 + src[i + 1] * 150 + src[i + 2] * 29) >> 8;
+      const v = lut[luma];
+      dst[i] = dst[i + 1] = dst[i + 2] = v;
+      dst[i + 3] = 255;
+    }
+    return out;
+  }
+
+  function unsharp(imgData, amount = 1.5) {
+    const { width: w, height: h, data: s } = imgData;
+    const g = new Float32Array(w * h);
+    for (let i = 0, j = 0; i < g.length; i++, j += 4) g[i] = (s[j] * 77 + s[j + 1] * 150 + s[j + 2] * 29) >> 8;
+    const out = new ImageData(w, h);
+    const d = out.data;
+    for (let y = 0; y < h; y++) {
+      const ym = y > 0 ? y - 1 : 0;
+      const yp = y < h - 1 ? y + 1 : h - 1;
+      for (let x = 0; x < w; x++) {
+        const xm = x > 0 ? x - 1 : 0;
+        const xp = x < w - 1 ? x + 1 : w - 1;
+        const idx = y * w + x;
+        const blur = (
+          g[ym * w + xm] + 2 * g[ym * w + x] + g[ym * w + xp] +
+          2 * g[y * w + xm] + 4 * g[idx] + 2 * g[y * w + xp] +
+          g[yp * w + xm] + 2 * g[yp * w + x] + g[yp * w + xp]
+        ) / 16;
+        const v = Math.max(0, Math.min(255, Math.round(g[idx] + amount * (g[idx] - blur))));
+        const j = idx * 4;
+        d[j] = d[j + 1] = d[j + 2] = v;
+        d[j + 3] = 255;
+      }
+    }
+    return out;
+  }
+
   async function scanTagQr(dec, src, W, H) {
-    const topRight = { x: Math.round(W * 0.4), y: 0, w: Math.round(W * 0.6), h: Math.round(H * 0.4) };
-    const top = { x: 0, y: 0, w: W, h: Math.round(H * 0.4) };
-    const base = { formats: ['QRCode'], tryInvert: true, tryRotate: true, tryDownscale: true };
+    const topRight = { x: Math.round(W * 0.38), y: 0, w: W - Math.round(W * 0.38), h: Math.round(H * 0.45) };
+    const top = { x: 0, y: 0, w: W, h: Math.round(H * 0.45) };
+    const base = { formats: ['QRCode'], tryRotate: true, tryDownscale: true };
     const extract = (texts) => [...new Set(texts.map((t) => parseBarcode(t, { TAG: true })).filter(Boolean).map((r) => r.cert))];
 
-    // TAG slabs etch a white-on-dark QR code in the upper-right of the label.
-    const steps = [
-      [topRight, 1, false, ['LocalAverage', 'GlobalHistogram']],
-      [topRight, 1.5, true, ['LocalAverage', 'GlobalHistogram']],
-      [topRight, 2, true, ['LocalAverage', 'GlobalHistogram']],
-      [topRight, 3, true, ['LocalAverage']],
-      [top, 1.5, true, ['LocalAverage', 'GlobalHistogram']],
-    ];
-    for (const [region, scale, sharp, bins] of steps) {
-      const imgData = grab(src, region, scale, sharp);
-      for (const binarizer of bins) {
-        const certs = extract(await dec.read(imgData, { ...base, binarizer }));
+    // Fast native pass first (handles crisp direct photos in ~10ms).
+    const nativeData = grab(src, topRight, 1, false);
+    for (const binarizer of ['LocalAverage', 'GlobalHistogram']) {
+      const certs = extract(await dec.read(nativeData, { ...base, tryInvert: true, binarizer }));
+      if (certs.length) return certs;
+    }
+    await sleep(0);
+
+    // TAG slabs etch frosted white QR codes on clear acrylic, so bright modules bloom wider than dark gaps.
+    // Inverted power curves (1 - (L/255)^exp) shrink white bloom back to 1:1 module width and invert to black-on-white.
+    // Try upper-right first (fast for centered slabs), then full top 45% for left-shifted slabs (e.g. timestamp notes on right).
+    for (const [region, scales] of [[topRight, [2, 3]], [top, [2, 3]]]) {
+      for (const scale of scales) {
+        const imgData = grab(src, region, scale, true);
+        for (const exp of [2.2, 3.2, 4.5]) {
+          const certs = extract(await dec.read(invGamma(imgData, exp), { ...base, tryInvert: false, binarizer: 'LocalAverage' }));
+          if (certs.length) return certs;
+        }
+        if (scale === 2) {
+          for (const binarizer of ['LocalAverage', 'GlobalHistogram']) {
+            const certs = extract(await dec.read(imgData, { ...base, tryInvert: true, binarizer }));
+            if (certs.length) return certs;
+          }
+        }
+        await sleep(0);
+      }
+    }
+
+    // Last resort for soft-focus or low-seated slabs: 3x3 unsharp mask on upper-right 55%.
+    const topRightTall = { x: Math.round(W * 0.38), y: 0, w: W - Math.round(W * 0.38), h: Math.round(H * 0.55) };
+    for (const scale of [2, 3]) {
+      const sharpData = unsharp(grab(src, topRightTall, scale, true), 1.5);
+      for (const exp of [2.2, 3.2]) {
+        const certs = extract(await dec.read(invGamma(sharpData, exp), { ...base, tryInvert: false, binarizer: 'LocalAverage' }));
         if (certs.length) return certs;
       }
       await sleep(0);
@@ -1068,12 +1137,6 @@
       render(rec);
       return;
     }
-    if (settings.dimViewed && viewed[itemId]) {
-      rec.view = 'viewed';
-      rec.msg = '';
-      render(rec);
-      return;
-    }
     const imgIds = cardImageIds(rec.el);
     const imgId = imgIds[0] || null;
     const cached = cache[itemId];
@@ -1347,14 +1410,14 @@
           } else if (entryGrader === 'TAG') {
             const hasRange = settings.min != null || settings.max != null;
             cls = hasRange ? 'psa-cf-match' : 'psa-cf-norange';
-            nodes.push(hasRange ? '✓ TAG: ' : 'TAG: ');
+            nodes.push('TAG: ');
             appendCertLinks(entry.c, 'TAG');
             title = `Found via ${entry.s || 'scan'}. Tap the number to open the TAG DIG report.`;
           } else {
             const flags = entry.c.map(inRange);
             const anyMatch = flags.some((f) => f === true);
             cls = flags[0] === null ? 'psa-cf-norange' : anyMatch ? 'psa-cf-match' : 'psa-cf-nomatch';
-            const prefix = flags[0] === null ? 'Cert: ' : anyMatch ? '✓ ' : '✗ Out of range: ';
+            const prefix = flags[0] === null || anyMatch ? 'PSA: ' : 'Out of range: ';
             nodes.push(prefix);
             appendCertLinks(entry.c, 'PSA');
             title = `Found via ${entry.s || 'scan'}. Tap the number to verify on psacard.com.`;
@@ -1522,15 +1585,6 @@
     dimViewedInput.addEventListener('change', (e) => {
       settings.dimViewed = e.target.checked;
       store.set('settings', settings);
-      if (!settings.dimViewed) {
-        recsById.forEach((recs) => recs.forEach((rec) => {
-          if (rec.view === 'viewed') {
-            rec.view = 'idle';
-            io.observe(rec.el);
-          }
-        }));
-        scanVisibleIdle();
-      }
       renderAll();
     });
   }

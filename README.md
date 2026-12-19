@@ -6,9 +6,10 @@ Most sellers never type the cert number into the listing, but it is printed as a
 
 | Badge | Meaning |
 |---|---|
-| **✓ 172444951** (green + green card border) | Cert is inside your range |
-| **✗ Out of range: 105298234** (dimmed card) | Cert found, but outside your range |
-| **Cert: 144635724** (blue + blue card border) | Cert found, no range set |
+| **PSA: 172444951** (green + green card border) | Cert is inside your range |
+| **Out of range: 105298234** (dimmed card) | Cert found, but outside your range |
+| **PSA: 144635724** (blue + blue card border) | Cert found, no range set |
+| **TAG: L9508027** (green/blue + card border) | TAG cert decoded from slab QR code |
 | **No cert in photo · tap to check listing** (dimmed card) | The main photo's barcode couldn't be read; tap to check the listing page |
 | **No cert found** (dimmed card) | Not in the photos or the listing details either |
 
