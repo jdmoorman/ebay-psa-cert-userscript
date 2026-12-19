@@ -1,13 +1,16 @@
 // ==UserScript==
 // @name         eBay PSA Cert Finder
 // @namespace    https://github.com/jdmoorman/ebay-psa-cert-userscript
-// @version      0.5.0
+// @version      0.6.0
 // @description  Reads PSA cert numbers from listing photos on eBay search results and flags listings whose cert falls in your range.
 // @author       jdmoorman
 // @license      MIT
 // @match        https://www.ebay.com/sch/*
 // @match        https://www.ebay.com/b/*
 // @match        https://www.ebay.com/itm/*
+// @match        https://www.ebay.com/mye/myebay/watchlist*
+// @match        https://www.ebay.com/mye/myebay/v2/watchlist*
+// @match        https://www.ebay.com/myb/WatchList*
 // @require      https://cdn.jsdelivr.net/npm/zxing-wasm@3.1.8/dist/iife/reader/index.js
 // @grant        GM.xmlHttpRequest
 // @grant        GM_xmlhttpRequest
@@ -40,6 +43,7 @@
   const VIEWED_MAX = 10000; // viewed listings remembered
   const NEG_TTL_MS = 7 * 24 * 3600 * 1000; // re-check "no cert found" listings after a week
   const MOBILE = typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches;
+  const IS_WATCHLIST = /^\/(?:mye\/myebay\/(?:v2\/)?watchlist|myb\/WatchList)/i.test(location.pathname);
   const SCAN_CONCURRENCY = MOBILE ? 2 : 3; // parallel photo downloads/decodes
   const DEEP_GAP_MS = 1500; // pause between listing-page fetches (be polite to eBay)
   const MAX_DEEP_PHOTOS = 5; // extra photos to try per listing during deep scan
@@ -849,15 +853,15 @@
     return html;
   }
 
-  async function deepScan(itemId, triedImgIds, hintGrader = null) {
+  async function deepScan(itemId, triedImgIds, hintGrader = null, allowed = settings.graders) {
     const html = await fetchItemPage(itemId);
     const doc = new DOMParser().parseFromString(html, 'text/html');
-    const fromText = certsFromItemDoc(doc, html);
+    const fromText = certsFromItemDoc(doc, html, allowed);
     if (fromText.c.length) return { g: fromText.g, c: fromText.c, s: 'listing details' };
     const tried = new Set(triedImgIds || []);
     const photos = galleryImageIds(doc).filter((id) => !tried.has(id)).slice(0, MAX_DEEP_PHOTOS);
     for (const photoId of photos) {
-      const res = await scanPhoto(photoId, hintGrader);
+      const res = await scanPhoto(photoId, hintGrader, allowed);
       if (res.c.length) return { g: res.g, c: res.c, s: 'another listing photo' };
     }
     return { g: null, c: [], s: null };
@@ -967,9 +971,9 @@
   // Finding listing cards on the page (layout-agnostic: single /itm/ listing container)
   // ---------------------------------------------------------------------------
   const ITEM_RE = /\/itm\/(?:[^/?#]*\/)?(\d{9,15})(?:[/?#]|$)/;
-  const CARD_MARKER_SEL = '.s-card, .s-item, .su-item-card, .s-item-card';
-  const TITLE_SEL = '.s-card__title, .s-item__title, .su-item-card__title, [role="heading"]';
-  const MEDIA_SEL = '.su-card-container__media, .s-card__media-wrapper, .su-media-container, .s-item__image-section, .s-item__image';
+  const CARD_MARKER_SEL = '.s-card, .s-item, .su-item-card, .s-item-card, .m-item-3';
+  const TITLE_SEL = '.s-card__title, .s-item__title, .su-item-card__title, .m-item-3-col__title, [role="heading"]';
+  const MEDIA_SEL = '.su-card-container__media, .s-card__media-wrapper, .su-media-container, .s-item__image-section, .s-item__image, .m-item-3-col__column--image, .m-item-3-col__column--imageResize';
 
   function itemIdOf(a) {
     const m = (a.getAttribute('href') || '').match(ITEM_RE);
@@ -1059,6 +1063,7 @@
     for (const a of document.querySelectorAll('a[href*="/itm/"]')) {
       const itemId = itemIdOf(a);
       if (!itemId || a.closest('[aria-hidden="true"], #psa-cf-panel')) continue;
+      if (IS_WATCHLIST && a.closest('.carousel__container, .carousel__list, [class*="merch"], [data-testid*="merch"]')) continue;
       const card = cardFor(a, itemId);
       if (!card || elToRec.has(card)) continue;
       const titleEl = card.querySelector(TITLE_SEL);
@@ -1111,10 +1116,21 @@
     return GRADERS.filter((g) => g.titleRe.test(title)).map((g) => g.id);
   }
 
+  function allowedGradersFor(title) {
+    if (!IS_WATCHLIST) return settings.graders;
+    const known = matchedKnownGraders(title);
+    return known.length ? Object.fromEntries(known.map((id) => [id, true])) : ALL_GRADERS;
+  }
+
   /** Returns the grader label if this listing is excluded by the current grader toggles, or null if allowed. */
   function excludedGrader(title) {
-    if (!GRADERS.some((g) => settings.graders[g.id])) return 'Off';
     const known = matchedKnownGraders(title);
+    if (IS_WATCHLIST) {
+      if (known.length) return null;
+      const m = (title || '').match(UNSUPPORTED_GRADER_RE);
+      return m ? m[1].toUpperCase() : null;
+    }
+    if (!GRADERS.some((g) => settings.graders[g.id])) return 'Off';
     if (known.length) {
       return known.some((id) => settings.graders[id]) ? null : known[0];
     }
@@ -1124,7 +1140,8 @@
 
   /** Returns a preferred enabled grader id from the title (e.g. 'TAG' or 'PSA'), or null. */
   function hintGrader(title) {
-    const known = matchedKnownGraders(title).filter((id) => settings.graders[id]);
+    const allowed = allowedGradersFor(title);
+    const known = matchedKnownGraders(title).filter((id) => allowed[id]);
     return known.length === 1 ? known[0] : null;
   }
 
@@ -1138,21 +1155,23 @@
       updatePanel();
       return;
     }
-    const lang = settings.englishOnly ? nonEnglishLang(rec.title) : null;
+    const lang = !IS_WATCHLIST && settings.englishOnly ? nonEnglishLang(rec.title) : null;
     if (lang) {
       rec.view = 'nonEnglish';
       rec.msg = lang;
       render(rec);
       return;
     }
+    const allowed = allowedGradersFor(rec.title);
     const imgIds = cardImageIds(rec.el);
     const imgId = imgIds[0] || null;
     const cached = cache[itemId];
-    if (cached && isFresh(cached) && (!imgId || !cached.i || cached.i === imgId)) {
+    const cacheGraderMismatch = IS_WATCHLIST && cached && !cached.c.length && Object.keys(allowed).some((id) => allowed[id] && !settings.graders[id]);
+    if (cached && isFresh(cached) && !cacheGraderMismatch && (!imgId || !cached.i || cached.i === imgId)) {
       rec.view = 'result';
       rec.msg = '';
       render(rec);
-      if (!cached.c.length && !cached.d) enqueueDeep(itemId, imgIds, hintGrader(rec.title));
+      if (!cached.c.length && !cached.d) enqueueDeep(itemId, imgIds, hintGrader(rec.title), allowed);
       return;
     }
     if (inflight.has(itemId)) {
@@ -1160,7 +1179,7 @@
       if (active) { rec.view = active.view; rec.msg = active.msg; render(rec); }
       return;
     }
-    const fromTitle = certsFromLabelledText(rec.title, settings.graders);
+    const fromTitle = certsFromLabelledText(rec.title, allowed);
     if (fromTitle.c.length) {
       setResult(itemId, { g: fromTitle.g, c: fromTitle.c, s: 'listing title', i: imgId });
       return;
@@ -1172,6 +1191,7 @@
 
   async function scanMain(rec) {
     const { itemId } = rec;
+    const allowed = allowedGradersFor(rec.title);
     const hint = hintGrader(rec.title);
     try {
       let imgIds = cardImageIds(rec.el);
@@ -1188,7 +1208,7 @@
           return;
         }
         setResult(itemId, { g: null, c: [], s: null, i: null, d: false });
-        enqueueDeep(itemId, [], hint);
+        enqueueDeep(itemId, [], hint, allowed);
         return;
       }
 
@@ -1200,7 +1220,7 @@
       for (let i = 0; i < toTry.length; i++) {
         tried.push(toTry[i]);
         try {
-          const res = await scanPhoto(toTry[i], hint);
+          const res = await scanPhoto(toTry[i], hint, allowed);
           if (res.c.length) {
             found = res;
             source = i === 0 ? 'barcode in main photo' : 'another card photo';
@@ -1215,7 +1235,7 @@
 
       setResult(itemId, { g: found.g, c: found.c, s: source, i: imgIds[0], d: false });
       inflight.delete(itemId);
-      if (!found.c.length) enqueueDeep(itemId, tried, hint);
+      if (!found.c.length) enqueueDeep(itemId, tried, hint, allowed);
     } catch (e) {
       inflight.delete(itemId);
       warn('scan failed', itemId, e);
@@ -1223,7 +1243,7 @@
     }
   }
 
-  function enqueueDeep(itemId, triedImgIds, hint = null) {
+  function enqueueDeep(itemId, triedImgIds, hint = null, allowed = settings.graders) {
     if (inflight.has(itemId) || status.deepPaused) return;
     inflight.set(itemId, 'deep');
     setView(itemId, 'deepQueued');
@@ -1236,7 +1256,7 @@
           : cache[itemId] && cache[itemId].i
             ? [cache[itemId].i]
             : [];
-        const r = await deepScan(itemId, tried, hint);
+        const r = await deepScan(itemId, tried, hint, allowed);
         setResult(itemId, { g: r.g, c: r.c, s: r.s, d: true });
       } catch (e) {
         if (e && e.botCheck) {
@@ -1269,6 +1289,7 @@
     padding:calc(4px * var(--psa-cf-scale, 1.5)) calc(7px * var(--psa-cf-scale, 1.5));border-radius:calc(6px * var(--psa-cf-scale, 1.5));
     color:#fff;background:rgba(0,0,0,.55);box-shadow:0 1px 3px rgba(0,0,0,.3);pointer-events:auto;cursor:default;
     white-space:normal;word-break:break-word;letter-spacing:.1px}
+  .psa-cf-badge[hidden]{display:none!important}
   .psa-cf-badge a{color:inherit;text-decoration:underline;text-underline-offset:2px}
   .psa-cf-badge.psa-cf-match{background:#1a7f37}
   .psa-cf-badge.psa-cf-nomatch{background:rgba(90,90,90,.7)}
@@ -1346,11 +1367,11 @@
       const entry = cache[rec.itemId];
       if (rec.view === 'result' && entry && !entry.c.length && !entry.d && !inflight.has(rec.itemId)) {
         status.deepPaused = false;
-        enqueueDeep(rec.itemId, cardImageIds(rec.el));
+        enqueueDeep(rec.itemId, cardImageIds(rec.el), hintGrader(rec.title), allowedGradersFor(rec.title));
       } else if (rec.view === 'error') {
         if (entry && !entry.c.length && !entry.d) {
           status.deepPaused = false;
-          enqueueDeep(rec.itemId, cardImageIds(rec.el));
+          enqueueDeep(rec.itemId, cardImageIds(rec.el), hintGrader(rec.title), allowedGradersFor(rec.title));
         } else {
           rec.noImgTries = 0;
           start(rec);
@@ -1383,7 +1404,7 @@
     };
     const entryGrader = (entry && entry.g) || 'PSA';
     const excl = excludedGrader(rec.title);
-    const lang = settings.englishOnly ? nonEnglishLang(rec.title) : null;
+    const lang = !IS_WATCHLIST && settings.englishOnly ? nonEnglishLang(rec.title) : null;
     if (excl) {
       cls = 'psa-cf-none';
       nodes.push(excl === 'Off' ? 'Filters off' : excl);
@@ -1394,7 +1415,7 @@
       nodes.push(lang);
       if (entry && entry.c.length) { nodes.push(': '); appendCertLinks(entry.c, entryGrader); }
       title = `Filtered out: listing title indicates ${lang}.`;
-    } else if (settings.dimViewed && viewed[rec.itemId]) {
+    } else if (!IS_WATCHLIST && settings.dimViewed && viewed[rec.itemId]) {
       cls = 'psa-cf-none';
       nodes.push('Viewed');
       if (entry && entry.c.length) { nodes.push(': '); appendCertLinks(entry.c, entryGrader); }
@@ -1425,7 +1446,12 @@
           break;
         }
         if (entry.c.length) {
-          if (!settings.graders[entryGrader]) {
+          if (IS_WATCHLIST) {
+            cls = 'psa-cf-norange';
+            nodes.push(`${entryGrader}: `);
+            appendCertLinks(entry.c, entryGrader);
+            title = `Found via ${entry.s || 'scan'}. Tap the number to open the ${entryGrader} cert page.`;
+          } else if (!settings.graders[entryGrader]) {
             cls = 'psa-cf-none';
             nodes.push(`${entryGrader}: `);
             appendCertLinks(entry.c, entryGrader);
@@ -1458,11 +1484,17 @@
     b.className = cls ? `psa-cf-badge ${cls}` : 'psa-cf-badge';
     b.title = title;
     b.replaceChildren(...nodes.map((n) => (typeof n === 'string' ? document.createTextNode(n) : n)));
-    const isNoMatch = b.classList.contains('psa-cf-nomatch') || b.classList.contains('psa-cf-none');
-    rec.el.classList.toggle('psa-cf-card-match', b.classList.contains('psa-cf-match'));
-    rec.el.classList.toggle('psa-cf-card-nomatch', isNoMatch);
-    if (!isNoMatch) rec.el.classList.remove('psa-cf-reveal');
-    rec.el.classList.toggle('psa-cf-card-norange', b.classList.contains('psa-cf-norange'));
+    if (IS_WATCHLIST) {
+      b.hidden = !!(excl && !(entry && entry.c.length));
+      rec.el.classList.remove('psa-cf-card-match', 'psa-cf-card-nomatch', 'psa-cf-reveal', 'psa-cf-card-norange');
+    } else {
+      b.hidden = false;
+      const isNoMatch = b.classList.contains('psa-cf-nomatch') || b.classList.contains('psa-cf-none');
+      rec.el.classList.toggle('psa-cf-card-match', b.classList.contains('psa-cf-match'));
+      rec.el.classList.toggle('psa-cf-card-nomatch', isNoMatch);
+      if (!isNoMatch) rec.el.classList.remove('psa-cf-reveal');
+      rec.el.classList.toggle('psa-cf-card-norange', b.classList.contains('psa-cf-norange'));
+    }
   }
 
   const renderAll = () => recsById.forEach((recs) => recs.forEach(render));
@@ -1931,7 +1963,7 @@
     viewed = loadCleanViewed(await store.get('viewed', {}));
     injectCss();
     buildPanel();
-    setupTouchReveal();
+    if (!IS_WATCHLIST) setupTouchReveal();
     setupViewedTracking();
     findCards();
 
