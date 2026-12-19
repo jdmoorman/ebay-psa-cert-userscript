@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         eBay PSA Cert Finder
 // @namespace    https://github.com/jdmoorman/ebay-psa-cert-userscript
-// @version      0.9.0
+// @version      0.9.1
 // @description  Reads PSA cert numbers from listing photos on eBay search results and flags listings whose cert falls in your range.
 // @author       jdmoorman
 // @license      MIT
@@ -1835,7 +1835,8 @@
   #psa-cf-mkt-pop .psa-cf-mkt-grade{font-size:11px;font-weight:700;color:#59636e;margin-bottom:2px}
   #psa-cf-mkt-pop .psa-cf-mkt-cell.is-current .psa-cf-mkt-grade{color:#0969da}
   #psa-cf-mkt-pop .psa-cf-mkt-val{font-size:14px;font-weight:700;color:#1f2328;line-height:1.2}
-  #psa-cf-mkt-pop .psa-cf-mkt-sub{font-size:10.5px;color:#59636e;margin-top:2px;line-height:1.25}
+  #psa-cf-mkt-pop .psa-cf-mkt-sub{display:flex;flex-direction:column;gap:1px;font-size:10.5px;color:#59636e;margin-top:3px;line-height:1.3}
+  #psa-cf-mkt-pop .psa-cf-mkt-sub-line{white-space:nowrap}
   #psa-cf-mkt-pop .psa-cf-mkt-others{display:flex;flex-wrap:wrap;gap:5px;margin-bottom:9px}
   #psa-cf-mkt-pop .psa-cf-mkt-other{font-size:11px;background:#f6f8fa;border:1px solid #d8dee4;border-radius:6px;padding:2px 6px;color:#1f2328}
   #psa-cf-mkt-pop .psa-cf-mkt-other.is-current{background:#eef6ff;border-color:#0969da;font-weight:600}
@@ -1857,6 +1858,11 @@
   .psa-cf-badge.psa-cf-none{background:rgba(90,90,90,.7)}
   .psa-cf-badge.psa-cf-error{background:#9a6700}
   .psa-cf-badge.psa-cf-tap{cursor:pointer}
+  @media (pointer: coarse), (max-width: 768px){
+    .psa-cf-badge{position:static!important;top:auto!important;left:auto!important;margin:6px 0 0!important;max-width:100%!important;width:fit-content!important;z-index:auto}
+    .psa-cf-badge.psa-cf-item-below{margin:6px 12px 10px!important}
+    .m-item-3-col__column--image:has(> .psa-cf-badge),.m-item-3-col__column--imageResize:has(> .psa-cf-badge){height:auto!important}
+  }
   .psa-cf-card-match{outline:var(--psa-cf-border, 4px) solid #1a7f37!important;outline-offset:calc(-1 * var(--psa-cf-border, 4px));border-radius:10px}
   .psa-cf-card-nomatch{opacity:.28;filter:grayscale(65%);transition:opacity .15s ease,filter .15s ease}
   @media (hover: hover) and (pointer: fine){.psa-cf-card-nomatch:hover{opacity:.75;filter:grayscale(15%)}}
@@ -2251,7 +2257,7 @@
             { className: `psa-cf-mkt-cell${isCur ? ' is-current' : ''}` },
             el('div', { className: 'psa-cf-mkt-grade' }, `PSA ${gr}`),
             el('div', { className: 'psa-cf-mkt-val' }, d ? fmtMoney(d.amount, d.currency) : '—'),
-            subs.length ? el('div', { className: 'psa-cf-mkt-sub' }, subs.join(' · ')) : null,
+            subs.length ? el('div', { className: 'psa-cf-mkt-sub' }, ...subs.map((line) => el('div', { className: 'psa-cf-mkt-sub-line' }, line))) : null,
           );
         });
         body.push(el('div', { className: 'psa-cf-mkt-grid' }, ...gridCells));
@@ -2842,11 +2848,16 @@
 
     const badge = document.createElement('psa-cf-badge');
     badge.className = 'psa-cf-badge';
+    const isItemBelow = () => MOBILE || window.innerWidth <= 768;
     const mountItemBadge = () => {
       const host = findItemMediaHost();
       if (!host) return false;
-      if (getComputedStyle(host).position === 'static') host.style.position = 'relative';
-      if (badge.parentElement !== host) host.appendChild(badge);
+      if (isItemBelow()) {
+        if (badge.previousElementSibling !== host) host.insertAdjacentElement('afterend', badge);
+      } else {
+        if (getComputedStyle(host).position === 'static') host.style.position = 'relative';
+        if (badge.parentElement !== host) host.appendChild(badge);
+      }
       return true;
     };
     mountItemBadge();
@@ -2906,7 +2917,8 @@
           grader: entry && entry.c.length ? (entry.g || 'PSA') : (specGrader && specGrader.known) || hint || null,
         }));
       }
-      badge.className = cls ? `psa-cf-badge ${cls}` : 'psa-cf-badge';
+      const belowCls = isItemBelow() ? ' psa-cf-item-below' : '';
+      badge.className = cls ? `psa-cf-badge ${cls}${belowCls}` : `psa-cf-badge${belowCls}`;
       badge.title = title;
       badge.replaceChildren(...nodes.map((n) => (typeof n === 'string' ? document.createTextNode(n) : n)));
     };
